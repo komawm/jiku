@@ -2576,10 +2576,44 @@ async fn run_daemon_loop_on_path(
                     }
                 }
 
-                match read_daemon_frame::<DaemonRpcRequest>(&mut stream).await {
+                let req_result = tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        tracing::info!("received SIGINT; shutting down jikud");
+                        break;
+                    }
+                    _ = sigterm.recv() => {
+                        tracing::info!("received SIGTERM; shutting down jikud");
+                        break;
+                    }
+                    res = tokio::time::timeout(std::time::Duration::from_millis(1000), read_daemon_frame::<DaemonRpcRequest>(&mut stream)) => {
+                        match res {
+                            Ok(inner) => inner,
+                            Err(_) => Err(anyhow::anyhow!("timeout waiting for daemon frame")),
+                        }
+                    }
+                };
+
+                match req_result {
                     Ok(req) => {
                         let (resp, shutdown) = engine.handle_rpc(&req).await;
-                        if let Err(e) = write_daemon_frame(&mut stream, &resp).await {
+                        let write_result = tokio::select! {
+                            _ = tokio::signal::ctrl_c() => {
+                                tracing::info!("received SIGINT; shutting down jikud");
+                                break;
+                            }
+                            _ = sigterm.recv() => {
+                                tracing::info!("received SIGTERM; shutting down jikud");
+                                break;
+                            }
+                            res = tokio::time::timeout(std::time::Duration::from_millis(1000), write_daemon_frame(&mut stream, &resp)) => {
+                                match res {
+                                    Ok(inner) => inner,
+                                    Err(_) => Err(anyhow::anyhow!("timeout writing daemon response")),
+                                }
+                            }
+                        };
+
+                        if let Err(e) = write_result {
                             tracing::warn!("failed writing daemon response: {e}");
                         }
                         if shutdown {
@@ -2596,7 +2630,7 @@ async fn run_daemon_loop_on_path(
                                 message: format!("malformed request frame: {e}"),
                             }),
                         };
-                        let _ = write_daemon_frame(&mut stream, &err_resp).await;
+                        let _ = tokio::time::timeout(std::time::Duration::from_millis(1000), write_daemon_frame(&mut stream, &err_resp)).await;
                     }
                 }
             }
@@ -4271,5 +4305,53 @@ mod tests {
         assert_eq!(reqs.len(), 2);
         assert_eq!(reqs[0].method, "vseat.wheel");
         assert_eq!(reqs[1].method, "vseat.relative_move");
+    }
+
+    #[tokio::test]
+    async fn daemon_handles_incomplete_frame_and_shutdown() {
+        use tokio::io::AsyncWriteExt;
+
+        let dir = unique_temp_dir("jiku-incomplete-frame");
+        fs::create_dir(&dir).unwrap();
+        let sock_path = dir.join("jiku.sock");
+
+        let config_path = dir.join("config.toml");
+        fs::write(&config_path, "").unwrap();
+        let policy_path = dir.join("policy.lua");
+        fs::write(&policy_path, "").unwrap();
+        let config_path_clone = config_path.clone();
+        let policy_path_clone = policy_path.clone();
+        let sock_path_clone = sock_path.clone();
+        let daemon_thread = std::thread::spawn(move || {
+            let mut engine = JikuEngine::from_resolved(Some(&config_path_clone), Some(&policy_path_clone), true).unwrap();
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let local = tokio::task::LocalSet::new();
+            local.block_on(&rt, async move {
+                run_daemon_loop_on_path(&mut engine, &sock_path_clone).await.unwrap();
+            });
+        });
+
+        tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+
+        let mut stream = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+        let len_bytes = 100u32.to_le_bytes();
+        stream.write_all(&len_bytes).await.unwrap();
+        stream.write_all(&[0u8; 10]).await.unwrap();
+
+        let status_res = tokio::spawn({
+            let sock = sock_path.clone();
+            async move {
+                let req = DaemonRpcRequest { id: 42, method: "status".to_string(), params: serde_json::Value::Null };
+                send_daemon_rpc(&sock, &req).await.unwrap()
+            }
+        }).await.unwrap();
+
+        assert_eq!(status_res.id, 42);
+
+        let req = DaemonRpcRequest { id: 43, method: "shutdown".to_string(), params: serde_json::Value::Null };
+        send_daemon_rpc(&sock_path, &req).await.unwrap();
+
+        let _ = daemon_thread.join();
+        let _ = fs::remove_dir_all(&dir);
     }
 }
