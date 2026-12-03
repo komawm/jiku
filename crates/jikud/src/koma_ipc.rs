@@ -32,8 +32,10 @@ use thiserror::Error;
 
 /// Canonical Koma wire protocol version.
 pub const KOMA_PROTOCOL_VERSION: &str = "0.1";
-const ADMIN_SOCKET_NAME: &str = "koma-admin.sock";
-const AGENT_SOCKET_NAME: &str = "koma-agent.sock";
+/// Canonical Koma admin Unix socket filename.
+pub const ADMIN_SOCKET_NAME: &str = "koma-admin.sock";
+/// Canonical Koma agent Unix socket filename.
+pub const AGENT_SOCKET_NAME: &str = "koma-agent.sock";
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SCM_FDS: usize = 4;
 

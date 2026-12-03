@@ -23,6 +23,7 @@ pub mod context_budget;
 pub mod daemon;
 pub mod drivers;
 pub mod grounding;
+pub mod init_config;
 pub mod jikubox;
 pub mod koma_ipc;
 pub mod lua_config;

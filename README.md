@@ -38,6 +38,14 @@ It lives at [`skills/jiku-desktop-orchestration/`](skills/jiku-desktop-orchestra
 just check
 cargo build --workspace --release --locked
 
+# Initialize starter ~/.config/jiku/config.lua and commented init.lua policy
+./target/release/jikud --init-config
+
+# Export session/socket environment into a fresh shell (bash, zsh, fish, nushell)
+eval "$(./target/release/jiku init bash)"
+# fish:    jiku init fish | source
+# nushell: jiku init nushell
+
 # Offline validation & daemon self-check (no API keys required)
 ./target/release/jikud --headless-check
 ./target/release/jikud --validate-config --config examples/config.toml --policy examples/init.lua

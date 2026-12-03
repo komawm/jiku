@@ -40,7 +40,10 @@ pub fn decode_png_rgba8(png_bytes: &[u8]) -> Result<RgbaImage> {
     let mut decoder = png::Decoder::new(Cursor::new(png_bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().context("invalid PNG header")?;
-    let mut raw = vec![0_u8; reader.output_buffer_size()];
+    let output_len = reader
+        .output_buffer_size()
+        .context("PNG output buffer size overflow")?;
+    let mut raw = vec![0_u8; output_len];
     let info = reader
         .next_frame(&mut raw)
         .context("failed to decode PNG frame")?;

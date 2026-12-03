@@ -38,6 +38,8 @@ Check these before planning work, because every failure below looks like a
 mysterious tool error later:
 
 ```bash
+jikud --init-config        # bootstrap ~/.config/jiku/{config.lua,init.lua} when absent
+eval "$(jiku init bash)"   # or: jiku init fish | source  (exports non-secret socket/session vars)
 komactl inventory          # a Koma compositor session must be reachable
 jiku status                # daemon, socket, model drivers, memory counts
 jikud --headless-check     # validate configuration without a graphical session
