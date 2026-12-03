@@ -60,6 +60,7 @@ use crate::{
         KomaCapturedFrame, KomaIpcClient, KomaIpcError, KomaPathWaypoint, KomaWorkspaceSummary,
     },
     lua_policy::JikuLuaPolicy,
+    sandbox::{SandboxEnforcementReport, apply_sandbox_policy, build_daemon_sandbox_policy},
 };
 
 const MAX_DAEMON_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -170,6 +171,9 @@ pub struct DaemonStatusReport {
     pub koma_workspaces: Vec<KomaWorkspaceSummary>,
     /// Diagnostic note if Koma was unreachable.
     pub koma_error: Option<String>,
+    /// Active Linux Landlock + seccomp runtime sandbox report, when running as a sandboxed daemon.
+    #[serde(default)]
+    pub sandbox: Option<SandboxEnforcementReport>,
 }
 
 /// Concrete Koma step action executed during [`JikuEngine::run_task`].
@@ -456,6 +460,7 @@ pub struct JikuEngine {
     last_context_report: Option<ContextBudgetReport>,
     last_cursor_xy: Option<(f64, f64)>,
     last_avatar_cue: Option<AvatarCue>,
+    sandbox_report: Option<SandboxEnforcementReport>,
 }
 
 impl JikuEngine {
@@ -507,6 +512,7 @@ impl JikuEngine {
             last_context_report: None,
             last_cursor_xy: None,
             last_avatar_cue: None,
+            sandbox_report: None,
         })
     }
 
@@ -621,6 +627,7 @@ impl JikuEngine {
             koma_instance_dir,
             koma_workspaces,
             koma_error,
+            sandbox: self.sandbox_report.clone(),
         })
     }
 
@@ -2527,19 +2534,61 @@ pub async fn run_daemon_server(
     policy_path: Option<&Path>,
     in_memory_db: bool,
 ) -> anyhow::Result<()> {
+    run_daemon_server_with_sandbox(
+        socket_override,
+        config_path,
+        policy_path,
+        in_memory_db,
+        !in_memory_db,
+    )
+    .await
+}
+
+/// Runs the persistent `jikud` Unix socket daemon with explicit control over Linux
+/// Landlock + seccomp sandbox enforcement.
+pub async fn run_daemon_server_with_sandbox(
+    socket_override: Option<&Path>,
+    config_path: Option<&Path>,
+    policy_path: Option<&Path>,
+    in_memory_db: bool,
+    enforce_sandbox: bool,
+) -> anyhow::Result<()> {
     let mut engine = JikuEngine::from_resolved(config_path, policy_path, in_memory_db)?;
     let socket_path = socket_override
         .map(expand_tilde_path)
         .unwrap_or_else(|| engine.config().daemon_socket_path());
 
-    run_daemon_loop_on_path(&mut engine, &socket_path).await
+    run_daemon_loop_on_path(&mut engine, &socket_path, enforce_sandbox).await
 }
 
 async fn run_daemon_loop_on_path(
     engine: &mut JikuEngine,
     socket_path: &Path,
+    enforce_sandbox: bool,
 ) -> anyhow::Result<()> {
     let (listener, _guard) = bind_daemon_listener(socket_path)?;
+
+    if enforce_sandbox {
+        let dropbox_dir = expand_tilde_path(Path::new(&engine.config.daemon.dropbox_dir));
+        let _ = fs::create_dir_all(&dropbox_dir);
+        let policy = build_daemon_sandbox_policy(
+            &engine.config,
+            engine.config_path.as_deref(),
+            engine.policy_path.as_deref(),
+            socket_path,
+        );
+        let report = apply_sandbox_policy(&policy)
+            .context("failed applying Linux Landlock/seccomp daemon sandbox")?;
+        tracing::info!(
+            landlock = ?report.landlock,
+            seccomp = ?report.seccomp,
+            read_only_rules = report.read_only_rules,
+            read_write_rules = report.read_write_rules,
+            denied_syscalls = report.denied_syscall_count,
+            "jikud runtime sandbox initialized"
+        );
+        engine.sandbox_report = Some(report);
+    }
 
     tracing::info!(socket = %socket_path.display(), "jikud daemon listening");
 
@@ -3147,7 +3196,7 @@ mod tests {
         assert_eq!(engine.config().planner_binding().1, "deepseek-v4.1-flash");
 
         let sock_for_server = sock_path.clone();
-        let server_fut = run_daemon_loop_on_path(&mut engine, &sock_for_server);
+        let server_fut = run_daemon_loop_on_path(&mut engine, &sock_for_server, false);
 
         let client_fut = async {
             for _ in 0..50 {
@@ -3859,6 +3908,7 @@ mod tests {
             last_context_report: None,
             last_cursor_xy: None,
             last_avatar_cue: None,
+            sandbox_report: None,
         }
     }
 

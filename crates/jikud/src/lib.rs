@@ -28,6 +28,7 @@ pub mod koma_ipc;
 pub mod lua_config;
 pub mod lua_policy;
 pub mod migrate;
+pub mod sandbox;
 
 use std::collections::HashSet;
 

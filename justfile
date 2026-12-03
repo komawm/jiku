@@ -38,6 +38,9 @@ clippy:
 test:
     cargo test --workspace --all-targets --locked
 
+deny:
+    cargo deny --locked check
+
 hooks-install:
     lefthook install pre-commit
     carryctx hooks install --compose
