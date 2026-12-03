@@ -81,6 +81,9 @@ pub struct JikuConfig {
     /// Prompt token budgeting and progressive compaction settings (`[context]`).
     #[serde(default)]
     pub context: ContextConfig,
+    /// Linux Landlock + seccomp runtime sandbox settings (`[sandbox]`).
+    #[serde(default)]
+    pub sandbox: SandboxConfig,
 }
 
 impl Default for JikuConfig {
@@ -157,6 +160,7 @@ impl Default for JikuConfig {
             tts: TtsToml::default(),
             avatar: AvatarToml::default(),
             context: ContextConfig::default(),
+            sandbox: SandboxConfig::default(),
         }
     }
 }
@@ -305,6 +309,19 @@ impl JikuConfig {
             return Err(ConfigError::Invalid(
                 "memory.l0_frame_ring_size and memory.app_quirk_max_chars must be > 0".to_string(),
             ));
+        }
+
+        for path in self
+            .sandbox
+            .extra_read_only_paths
+            .iter()
+            .chain(self.sandbox.extra_read_write_paths.iter())
+        {
+            if path.trim().is_empty() {
+                return Err(ConfigError::Invalid(
+                    "sandbox path allowlist entries must not be empty".to_string(),
+                ));
+            }
         }
 
         Ok(())
@@ -547,6 +564,38 @@ pub struct RoleSpec {
     /// Optional model context window ceiling in tokens (overrides `[context].max_context_tokens`).
     #[serde(default)]
     pub max_context_tokens: Option<u32>,
+}
+
+/// `[sandbox]` Linux Landlock + seccomp runtime isolation settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxConfig {
+    /// Enforce Landlock filesystem boundaries (`~/JikuBox/`, config, state, runtime, workspace)
+    /// when starting `jikud --daemon` on Linux (default `true`).
+    pub landlock_enabled: bool,
+    /// Enforce seccomp-BPF syscall filtering when starting `jikud --daemon` on Linux
+    /// (default `true`).
+    pub seccomp_enabled: bool,
+    /// Refuse to start if the host kernel cannot enforce Landlock or seccomp (default `false`:
+    /// degrade gracefully with explicit status reporting on kernels lacking Landlock LSM).
+    pub strict: bool,
+    /// Additional read-only paths allowed under Landlock.
+    pub extra_read_only_paths: Vec<String>,
+    /// Additional read-write workspace paths allowed under Landlock.
+    pub extra_read_write_paths: Vec<String>,
+}
+
+impl Default for SandboxConfig {
+    fn default() -> Self {
+        Self {
+            landlock_enabled: true,
+            seccomp_enabled: true,
+            strict: false,
+            extra_read_only_paths: Vec::new(),
+            extra_read_write_paths: Vec::new(),
+        }
+    }
 }
 
 /// `[daemon]` settings.

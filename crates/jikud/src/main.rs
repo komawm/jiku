@@ -9,8 +9,9 @@ use jiku_tts::{AvatarEmotion, NoopTtsProvider, TtsProvider as _};
 use jikud::{
     ControlPlaneRoute, DecisionCompilerConfig,
     config::JikuConfig,
-    daemon::{JikuEngine, run_daemon_server},
+    daemon::{JikuEngine, run_daemon_server_with_sandbox},
     lua_policy::JikuLuaPolicy,
+    sandbox::run_sandbox_selftest,
 };
 use serde_json::json;
 use tracing_subscriber::EnvFilter;
@@ -28,6 +29,10 @@ struct CliArgs {
     migrate_config: bool,
     out: Option<PathBuf>,
     force: bool,
+    no_sandbox: bool,
+    sandbox_selftest: bool,
+    workspace_dir: Option<PathBuf>,
+    forbidden_file: Option<PathBuf>,
 }
 
 fn print_usage() {
@@ -45,6 +50,8 @@ OPTIONS:\n    \
     --out <PATH>            Destination for --migrate-config output\n    \
     --force                 Allow --migrate-config to overwrite an existing file\n    \
     --headless-check        Run offline engine, Phodopus sandbox, SQLite FTS5, and compiler checks\n    \
+    --no-sandbox            Disable Linux Landlock/seccomp enforcement when starting --daemon\n    \
+    --sandbox-selftest      Enforce Landlock + seccomp in this process, verify restrictions, and exit\n    \
     -V, --version           Print version information\n    \
     -h, --help              Print help"
     );
@@ -69,6 +76,22 @@ fn parse_args() -> Result<CliArgs, i32> {
             "--headless-check" => out.headless_check = true,
             "--migrate-config" => out.migrate_config = true,
             "--force" => out.force = true,
+            "--no-sandbox" => out.no_sandbox = true,
+            "--sandbox-selftest" => out.sandbox_selftest = true,
+            "--workspace-dir" => {
+                let Some(val) = args.next() else {
+                    eprintln!("error: --workspace-dir requires a path argument");
+                    return Err(2);
+                };
+                out.workspace_dir = Some(PathBuf::from(val));
+            }
+            "--forbidden-file" => {
+                let Some(val) = args.next() else {
+                    eprintln!("error: --forbidden-file requires a path argument");
+                    return Err(2);
+                };
+                out.forbidden_file = Some(PathBuf::from(val));
+            }
             "--out" => {
                 let Some(val) = args.next() else {
                     eprintln!("error: --out requires a path argument");
@@ -261,6 +284,40 @@ async fn main() {
         return;
     }
 
+    if args.sandbox_selftest {
+        let (cfg, cfg_path) = match JikuConfig::load_resolved(args.config.as_deref()) {
+            Ok(loaded) => loaded,
+            Err(e) => {
+                eprintln!("configuration error: {e}");
+                process::exit(1);
+            }
+        };
+        let socket_path = args
+            .socket
+            .clone()
+            .unwrap_or_else(|| cfg.daemon_socket_path());
+        match run_sandbox_selftest(
+            &cfg,
+            cfg_path.as_deref(),
+            args.policy.as_deref(),
+            &socket_path,
+            args.workspace_dir.as_deref(),
+            args.forbidden_file.as_deref(),
+        ) {
+            Ok(report) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+            }
+            Err(e) => {
+                eprintln!("sandbox selftest failed: {e:#}");
+                process::exit(1);
+            }
+        }
+        return;
+    }
+
     if args.headless_check {
         if let Err(e) = run_headless_check(&args).await {
             eprintln!("headless check failed: {e:#}");
@@ -275,11 +332,12 @@ async fn main() {
         .with_writer(std::io::stderr)
         .try_init();
 
-    if let Err(e) = run_daemon_server(
+    if let Err(e) = run_daemon_server_with_sandbox(
         args.socket.as_deref(),
         args.config.as_deref(),
         args.policy.as_deref(),
         false,
+        !args.no_sandbox,
     )
     .await
     {

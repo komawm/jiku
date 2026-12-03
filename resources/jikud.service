@@ -21,6 +21,13 @@ ProtectKernelTunables=yes
 ProtectKernelModules=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
+PrivateDevices=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @module @raw-io @reboot @swap @clock @cpu-emulation @obsolete @debug
 
 # Mask real $HOME with an empty tmpfs; expose ONLY explicit allowlisted directories:
 ProtectHome=tmpfs
