@@ -21,6 +21,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 struct CliArgs {
     daemon: bool,
     validate_config: bool,
+    init_config: bool,
     headless_check: bool,
     config: Option<PathBuf>,
     policy: Option<PathBuf>,
@@ -41,9 +42,10 @@ OPTIONS:\n    \
     --config <PATH>         Path to config.toml or config.lua (default: $JIKU_CONFIG or ~/.config/jiku/config.toml)\n    \
     --policy <PATH>         Path to init.lua (default: $JIKU_POLICY or ~/.config/jiku/init.lua)\n    \
     --validate-config       Validate configuration and Lua policy, then exit\n    \
+    --init-config           Write starter config.lua and commented init.lua templates when absent\n    \
     --migrate-config        Emit an equivalent config.lua (stdout, or --out <PATH>)\n    \
     --out <PATH>            Destination for --migrate-config output\n    \
-    --force                 Allow --migrate-config to overwrite an existing file\n    \
+    --force                 Allow --init-config / --migrate-config to overwrite existing config files\n    \
     --headless-check        Run offline engine, Phodopus sandbox, SQLite FTS5, and compiler checks\n    \
     -V, --version           Print version information\n    \
     -h, --help              Print help"
@@ -66,6 +68,7 @@ fn parse_args() -> Result<CliArgs, i32> {
             }
             "--daemon" => out.daemon = true,
             "--validate-config" => out.validate_config = true,
+            "--init-config" => out.init_config = true,
             "--headless-check" => out.headless_check = true,
             "--migrate-config" => out.migrate_config = true,
             "--force" => out.force = true,
@@ -181,12 +184,64 @@ async fn main() {
         Err(code) => process::exit(code),
     };
 
+    if args.init_config {
+        match jikud::init_config::init_config_files(
+            args.config.as_deref(),
+            args.policy.as_deref(),
+            args.force,
+        ) {
+            Ok(report) => {
+                if report.config_overwritten {
+                    println!("overwrote {}", report.config_path.display());
+                } else {
+                    println!("wrote {}", report.config_path.display());
+                }
+                match report.policy_status {
+                    jikud::init_config::PolicyInitStatus::Created => {
+                        println!("wrote {}", report.policy_path.display());
+                    }
+                    jikud::init_config::PolicyInitStatus::RefreshedTemplate => {
+                        println!("overwrote {}", report.policy_path.display());
+                    }
+                    jikud::init_config::PolicyInitStatus::PreservedExisting => {
+                        println!("preserved existing {}", report.policy_path.display());
+                    }
+                    jikud::init_config::PolicyInitStatus::PreservedHandEdited => {
+                        println!(
+                            "preserved hand-edited policy {}",
+                            report.policy_path.display()
+                        );
+                    }
+                }
+                if let Some(toml) = jikud::migrate::shadowed_toml(&report.config_path) {
+                    eprintln!(
+                        "note: {} is still loaded first and overlaid by {}; remove or rename it to avoid editing dead configuration",
+                        toml.display(),
+                        report.config_path.display()
+                    );
+                }
+            }
+            Err(e) => {
+                eprintln!("init-config error: {e}");
+                process::exit(1);
+            }
+        }
+        return;
+    }
+
     if args.validate_config {
         match (
             JikuConfig::load_resolved(args.config.as_deref()),
             JikuLuaPolicy::load_resolved(args.policy.as_deref()),
         ) {
             (Ok((cfg, cfg_path)), Ok((lua, pol_path))) => {
+                let warnings = jikud::init_config::check_template_version_warnings(
+                    cfg_path.as_deref(),
+                    pol_path.as_deref(),
+                );
+                for warning in &warnings {
+                    eprintln!("warning: {warning}");
+                }
                 let (planner_provider, planner_model, planner_role) = cfg.planner_binding();
                 let thinking = cfg
                     .providers
@@ -207,6 +262,7 @@ async fn main() {
                         "model": cfg.decision_router.decision_model_id,
                     },
                     "lua_hook_counts": lua.hook_counts(),
+                    "warnings": warnings,
                 });
                 println!(
                     "{}",

@@ -14,6 +14,7 @@ use jiku::{
         AvatarStageConfig, AvatarStageSnapshot, DEFAULT_AVATAR_STAGE_ADDR, serve_avatar_stage,
     },
     client::{JikuClient, JikuClientOptions},
+    init_shell::{InitShell, render_init_script, resolve_shell_env},
     mcp::{run_mcp_stdio, tool_definitions},
 };
 mod completions;
@@ -52,6 +53,7 @@ COMMANDS:\n    \
     context inspect         Inspect context budget and progressive waterfall compaction\n    \
     bench run               Run 2x2 Decision x Grounding VirtualPaint ablation benchmark\n    \
     mcp                     Run stdio JSON-RPC 2.0 MCP server (--stateless | --print-tools)\n    \
+    init <bash|zsh|fish|nushell> [--unset]  Print shell environment exports for the active session\n    \
     completions <bash|zsh|fish>   Print a shell completion script and exit"
     )
 }
@@ -214,6 +216,13 @@ async fn dispatch(globals: GlobalOpts, subcmd: &str, tail: &[String]) -> Result<
             JikuConfig::load_resolved(globals.config.as_deref()).map_err(|e| anyhow::anyhow!(e))?;
         let (lua, pol_path) = JikuLuaPolicy::load_resolved(globals.policy.as_deref())
             .map_err(|e| anyhow::anyhow!(e))?;
+        let warnings = jikud::init_config::check_template_version_warnings(
+            cfg_path.as_deref(),
+            pol_path.as_deref(),
+        );
+        for warning in &warnings {
+            eprintln!("warning: {warning}");
+        }
         let (planner_provider, planner_model, planner_role) = cfg.planner_binding();
         let thinking = cfg
             .providers
@@ -228,6 +237,7 @@ async fn dispatch(globals: GlobalOpts, subcmd: &str, tail: &[String]) -> Result<
             "planner_thinking_enabled": thinking,
             "decision_model": cfg.decision_router.decision_model_id,
             "lua_hook_counts": lua.hook_counts(),
+            "warnings": warnings,
         });
         if globals.json {
             println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
@@ -289,6 +299,43 @@ async fn dispatch(globals: GlobalOpts, subcmd: &str, tail: &[String]) -> Result<
                 print!("{rendered}");
             }
         }
+        return Ok(());
+    }
+
+    if subcmd == "init" {
+        let mut unset = false;
+        let mut shell_arg: Option<&str> = None;
+        for arg in tail {
+            match arg.as_str() {
+                "--unset" => unset = true,
+                other if other.starts_with('-') => {
+                    return Err(CmdError::Usage(format!("unknown init option `{other}`")));
+                }
+                other => {
+                    if shell_arg.is_some() {
+                        return Err(CmdError::Usage(format!(
+                            "unexpected extra argument `{other}` for init"
+                        )));
+                    }
+                    shell_arg = Some(other);
+                }
+            }
+        }
+        let Some(name) = shell_arg else {
+            return Err(CmdError::Usage(
+                "usage: jiku init <bash|zsh|fish|nushell> [--unset]".to_string(),
+            ));
+        };
+        let Some(shell) = InitShell::parse(name) else {
+            return Err(CmdError::Usage(format!(
+                "unknown shell `{name}` (expected bash, zsh, fish, or nushell)"
+            )));
+        };
+        let (cfg, _) = JikuConfig::load_resolved(globals.config.as_deref())
+            .unwrap_or_else(|_| (JikuConfig::default(), None));
+        let snapshot =
+            resolve_shell_env(&cfg, globals.socket.as_deref(), globals.policy.as_deref());
+        print!("{}", render_init_script(shell, &snapshot, unset));
         return Ok(());
     }
 

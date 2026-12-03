@@ -489,6 +489,17 @@ const ROOT_SUBS: &[Cmd] = &[
         subs: &[],
     },
     Cmd {
+        name: "init",
+        desc: "Print shell environment setup for bash, zsh, fish, or nushell",
+        opts: &[Opt {
+            long: "unset",
+            short: None,
+            takes_value: false,
+            desc: "Print unset commands for the shell",
+        }],
+        subs: &[],
+    },
+    Cmd {
         name: "completions",
         desc: "Print a shell completion script",
         opts: &[],

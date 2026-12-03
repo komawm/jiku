@@ -4,6 +4,7 @@
 
 pub mod avatar_stage;
 pub mod client;
+pub mod init_shell;
 pub mod mcp;
 
 /// Planned command surfaces exposed by the `jiku` client controller over the
