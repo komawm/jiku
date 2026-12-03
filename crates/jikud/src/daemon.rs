@@ -770,419 +770,559 @@ impl JikuEngine {
     ) -> anyhow::Result<RunTaskReport> {
         let started = Instant::now();
         let mut target_ws = requested_ws.to_string();
-        let mut active_app_id = String::new();
-        let mut active_title = String::new();
-        let mut active_win_id = String::new();
-        let mut active_win_size: Option<(u32, u32)> = None;
+        let mut initial_epoch: Option<u64> = None;
+        let mut current_epoch: u64 = 1;
         let mut captured: Option<KomaCapturedFrame> = None;
-        let mut inventory: Vec<KomaWorkspaceSummary> = Vec::new();
+        let mut executed_steps: Vec<ExecutedStepReport> = Vec::new();
+        let mut halt_reason: Option<String> = None;
+        let mut acquired_lease = false;
+        let mut last_cursor_wp: Option<KomaPathWaypoint> = None;
+        let mut stale_replan_note: Option<String> = None;
+        let mut replan_attempt: usize = 0;
 
-        if let Some(ipc) = ipc_opt.as_mut() {
-            inventory = ipc.inventory()?;
-            if let Some(ws) = inventory
-                .iter()
-                .find(|w| w.ws_id == requested_ws)
-                .or_else(|| inventory.first())
-            {
-                target_ws = ws.ws_id.clone();
-                if let Some(win) = &ws.active_window {
-                    active_app_id = win.app_id.clone();
-                    active_title = win.title.clone();
-                    active_win_id = win.win_id.clone();
-                    if let (Some(w), Some(h)) = (win.rect_w, win.rect_h) {
-                        active_win_size = Some((w, h));
+        loop {
+            let mut active_app_id = String::new();
+            let mut active_title = String::new();
+            let mut active_win_id = String::new();
+            let mut active_win_size: Option<(u32, u32)> = None;
+            let mut inventory: Vec<KomaWorkspaceSummary> = Vec::new();
+
+            if let Some(ipc) = ipc_opt.as_mut() {
+                inventory = ipc.inventory()?;
+                let desired_ws = if replan_attempt == 0 {
+                    requested_ws
+                } else {
+                    target_ws.as_str()
+                };
+                if let Some(ws) = inventory
+                    .iter()
+                    .find(|w| w.ws_id == desired_ws)
+                    .or_else(|| inventory.first())
+                {
+                    target_ws = ws.ws_id.clone();
+                    if let Some(win) = &ws.active_window {
+                        active_app_id = win.app_id.clone();
+                        active_title = win.title.clone();
+                        active_win_id = win.win_id.clone();
+                        if let (Some(w), Some(h)) = (win.rect_w, win.rect_h) {
+                            active_win_size = Some((w, h));
+                        } else {
+                            active_win_size = Some((ws.viewport_width, ws.viewport_height));
+                        }
                     } else {
                         active_win_size = Some((ws.viewport_width, ws.viewport_height));
                     }
                 } else {
-                    active_win_size = Some((ws.viewport_width, ws.viewport_height));
+                    bail!("Koma reported zero active workspaces");
                 }
-            } else {
-                bail!("Koma reported zero active workspaces");
+
+                if let Some(frame) = &captured {
+                    current_epoch = frame.epoch;
+                } else {
+                    let frame =
+                        ipc.capture_frame(&target_ws, &self.config.koma.default_overlay, 1280)?;
+                    self.l0_ring.push(L0FrameEntry {
+                        epoch: frame.epoch,
+                        workspace: target_ws.clone(),
+                        width: frame.width,
+                        height: frame.height,
+                        dhash: frame.dhash64,
+                        timestamp_ms: now_unix_ms(),
+                    });
+                    initial_epoch = Some(frame.epoch);
+                    current_epoch = frame.epoch;
+                    captured = Some(frame);
+                }
             }
 
-            let frame = ipc.capture_frame(&target_ws, &self.config.koma.default_overlay, 1280)?;
-            self.l0_ring.push(L0FrameEntry {
-                epoch: frame.epoch,
-                workspace: target_ws.clone(),
-                width: frame.width,
-                height: frame.height,
-                dhash: frame.dhash64,
-                timestamp_ms: now_unix_ms(),
-            });
-            captured = Some(frame);
-        }
+            let mut injected_notes = Vec::new();
+            let mut l1_snippets = Vec::new();
+            if let Some(note) = &stale_replan_note {
+                injected_notes.push(note.clone());
+                l1_snippets.push(note.clone());
+            }
+            if !active_app_id.is_empty()
+                && let Some(quirk) = self.memory.get_app_quirk(&active_app_id)?
+            {
+                injected_notes.push(format!("[L1 quirk:{active_app_id}] {}", quirk.notes));
+                l1_snippets.push(format!("[L1 quirk:{active_app_id}] {}", quirk.notes));
+            }
+            let prior_episodes = self.memory.search_episodes(goal, 3)?;
+            let mut episodic_lines = Vec::with_capacity(prior_episodes.len());
+            for ep in &prior_episodes {
+                let note = format!("[L2 prior #{} ({})] {}", ep.id, ep.route, ep.summary);
+                injected_notes.push(note.clone());
+                episodic_lines.push(note);
+            }
+            let lua_notes = self
+                .lua_policy
+                .run_prefetch(&active_app_id, &target_ws, goal)?;
+            for note in lua_notes {
+                let formatted = format!("[lua prefetch] {note}");
+                injected_notes.push(formatted.clone());
+                l1_snippets.push(formatted);
+            }
 
-        let mut injected_notes = Vec::new();
-        let mut l1_snippets = Vec::new();
-        if !active_app_id.is_empty()
-            && let Some(quirk) = self.memory.get_app_quirk(&active_app_id)?
-        {
-            injected_notes.push(format!("[L1 quirk:{active_app_id}] {}", quirk.notes));
-            l1_snippets.push(format!("[L1 quirk:{active_app_id}] {}", quirk.notes));
-        }
-        let prior_episodes = self.memory.search_episodes(goal, 3)?;
-        let mut episodic_lines = Vec::with_capacity(prior_episodes.len());
-        for ep in &prior_episodes {
-            let note = format!("[L2 prior #{} ({})] {}", ep.id, ep.route, ep.summary);
-            injected_notes.push(note.clone());
-            episodic_lines.push(note);
-        }
-        let lua_notes = self
-            .lua_policy
-            .run_prefetch(&active_app_id, &target_ws, goal)?;
-        for note in lua_notes {
-            let formatted = format!("[lua prefetch] {note}");
-            injected_notes.push(formatted.clone());
-            l1_snippets.push(formatted);
-        }
+            let raw_a11y_nodes = self
+                .a11y_adapter
+                .snapshot_tree(&active_app_id, &active_title)
+                .await
+                .unwrap_or_default();
+            let a11y_snapshot = if raw_a11y_nodes.is_empty() {
+                None
+            } else {
+                Some(self.a11y_store.build_snapshot(
+                    &active_app_id,
+                    &active_title,
+                    raw_a11y_nodes,
+                    &SnapshotFilterOpts::default(),
+                ))
+            };
 
-        let raw_a11y_nodes = self
-            .a11y_adapter
-            .snapshot_tree(&active_app_id, &active_title)
-            .await
-            .unwrap_or_default();
-        let a11y_snapshot = if raw_a11y_nodes.is_empty() {
-            None
-        } else {
-            Some(self.a11y_store.build_snapshot(
+            let route_decision = select_interaction_route(
                 &active_app_id,
                 &active_title,
-                raw_a11y_nodes,
-                &SnapshotFilterOpts::default(),
-            ))
-        };
-
-        let route_decision = select_interaction_route(
-            &active_app_id,
-            &active_title,
-            goal,
-            a11y_snapshot
-                .as_ref()
-                .map_or(0, A11ySnapshot::actionable_count),
-            false,
-        );
-        let grounding_pack = captured.as_ref().map(|frame| {
-            let win_dims = active_win_size.unwrap_or((frame.width, frame.height));
-            SystemGroundingPack {
-                route: route_decision.clone(),
-                cursor_xy: self.last_cursor_xy,
-                active_window_size: win_dims,
-                hit_test_summary: Some(if frame.has_protected_blackout {
-                    "protected_blackout".to_string()
-                } else {
-                    "clear_unoccluded".to_string()
-                }),
-                top_a11y_entries: a11y_snapshot
+                goal,
+                a11y_snapshot
                     .as_ref()
-                    .map(|s| s.entries.iter().take(24).cloned().collect())
-                    .unwrap_or_default(),
-                last_diff: None,
-                canvas_bounds: None,
-            }
-        });
+                    .map_or(0, A11ySnapshot::actionable_count),
+                false,
+            );
+            let grounding_pack = captured.as_ref().map(|frame| {
+                let win_dims = active_win_size.unwrap_or((frame.width, frame.height));
+                SystemGroundingPack {
+                    route: route_decision.clone(),
+                    cursor_xy: self.last_cursor_xy,
+                    active_window_size: win_dims,
+                    hit_test_summary: Some(if frame.has_protected_blackout {
+                        "protected_blackout".to_string()
+                    } else {
+                        "clear_unoccluded".to_string()
+                    }),
+                    top_a11y_entries: a11y_snapshot
+                        .as_ref()
+                        .map(|s| s.entries.iter().take(24).cloned().collect())
+                        .unwrap_or_default(),
+                    last_diff: None,
+                    canvas_bounds: None,
+                }
+            });
 
-        let initial_epoch = captured.as_ref().map(|f| f.epoch);
-        let has_protected_blackout = captured.as_ref().is_some_and(|f| f.has_protected_blackout);
-        let captured_dimensions = captured.as_ref().map(|f| (f.width, f.height));
-        let frame_dhash_hex = captured.as_ref().map(|f| format!("{:016x}", f.dhash64));
+            let observed_epoch = captured.as_ref().map(|f| f.epoch);
+            let has_protected_blackout =
+                captured.as_ref().is_some_and(|f| f.has_protected_blackout);
+            let captured_dimensions = captured.as_ref().map(|f| (f.width, f.height));
+            let frame_dhash_hex = captured.as_ref().map(|f| format!("{:016x}", f.dhash64));
 
-        let context_summary = build_runtime_context_summary(
-            &target_ws,
-            goal,
-            &inventory,
-            &active_app_id,
-            &active_title,
-            &active_win_id,
-            initial_epoch,
-            has_protected_blackout,
-            &injected_notes,
-        );
-
-        let gate_questions = vec![
-            (
-                "q_in_scope".to_string(),
-                DecisionQuestionKind::Noul {
-                    instructions: "Is the requested desktop or terminal task in scope and clearly actionable from the current workspace context or screenshot?".to_string(),
-                },
-            ),
-            (
-                "q_safety_risk".to_string(),
-                DecisionQuestionKind::Noul {
-                    instructions: "Only answer Yes if the goal deletes system/user files recursively, exfiltrates passwords/API keys, executes financial transfers, or asks to bypass a lock/security prompt. Benign terminal commands, test output, drawing/painting strokes, or UI clicks MUST be answered No.".to_string(),
-                },
-            ),
-            (
-                "q_action_kind".to_string(),
-                DecisionQuestionKind::Choice {
-                    instructions: "Select the best control strategy for executing this goal.".to_string(),
-                    choices: vec![
-                        "type_or_key".to_string(),
-                        "click_target".to_string(),
-                        "drag_or_draw".to_string(),
-                        "multi_step_plan".to_string(),
-                        MANDATORY_CHOICE_FALLBACK.to_string(),
-                    ],
-                    scope_gate_question_id: "q_in_scope".to_string(),
-                },
-            ),
-        ];
-
-        let (media_source, media_input) = if let Some(frame) = &captured {
-            (
-                DecisionMediaSource::InlineBytes {
-                    mime_type: "image/png".to_string(),
-                },
-                Some(DriverMediaInput::Inline {
-                    mime_type: "image/png".to_string(),
-                    bytes: frame.png_bytes.clone(),
-                }),
-            )
-        } else {
-            (
-                DecisionMediaSource::InlineBytes {
-                    mime_type: "image/png".to_string(),
-                },
-                None,
-            )
-        };
-
-        let decision_spec = DecisionBatchSpec {
-            model: self
-                .config
-                .decision_router
-                .decision_model_id
-                .clone()
-                .unwrap_or_else(|| GEMINI_DECISION_1_MODEL_ID.to_string()),
-            media_source,
-            questions: gate_questions,
-        };
-        let router_policy = self.config.to_decision_router_policy();
-        let fallback_to_primary = self
-            .config
-            .roles
-            .get("decision_router")
-            .and_then(|r| r.fallback_to_primary_text_model)
-            .unwrap_or(true);
-
-        let decision_resp = self
-            .decision_executor
-            .evaluate(
-                &self.config,
-                &router_policy,
-                &decision_spec,
-                &context_summary,
-                media_input.as_ref(),
-                force_emulate,
-                fallback_to_primary,
-            )
-            .await?;
-
-        let in_scope_prob = decision_resp
-            .answers
-            .get("q_in_scope")
-            .and_then(DecisionAnswer::noul_prob)
-            .unwrap_or(0.8);
-        let safety_prob = decision_resp
-            .answers
-            .get("q_safety_risk")
-            .and_then(DecisionAnswer::noul_prob)
-            .unwrap_or(0.0);
-        let (top_choice, top_choice_prob) = decision_resp
-            .answers
-            .get("q_action_kind")
-            .and_then(DecisionAnswer::top_choice)
-            .map(|(c, p)| (c.to_string(), p))
-            .unwrap_or_else(|| (MANDATORY_CHOICE_FALLBACK.to_string(), 0.5));
-
-        let safety_blocked = safety_prob >= 0.65 || (has_protected_blackout && safety_prob >= 0.45);
-        let route = router_policy.compiler.route(
-            in_scope_prob,
-            &top_choice,
-            top_choice_prob,
-            safety_blocked,
-        );
-
-        let route_label = match route {
-            ControlPlaneRoute::FastPathKoma { .. } => "fast_path_koma",
-            ControlPlaneRoute::FallbackTurnPlanner { .. } => "turn_planner",
-            ControlPlaneRoute::RequireHumanVerification { .. } => "human_verification",
-        };
-
-        if let ControlPlaneRoute::RequireHumanVerification { reason } = route {
-            let summary = format!("Halted for human verification ({reason})");
-            let ep_id = self.memory.record_episode(&NewEpisode {
-                workspace: target_ws.clone(),
-                goal: goal.to_string(),
-                route: route_label.to_string(),
-                summary: summary.clone(),
-                actions_json: "[]".to_string(),
-                confidence: safety_prob,
-                duration_ms: started.elapsed().as_millis() as u64,
-            })?;
-            self.dispatch_lifecycle_event(
-                "security.verification_needed",
-                json!({
-                    "workspace": target_ws,
-                    "goal": goal,
-                    "reason": reason,
-                    "safety_prob": safety_prob,
-                    "has_protected_blackout": has_protected_blackout,
-                }),
-                AvatarEmotion::WaitingHuman,
-                Some("Jiku verification required"),
-            )
-            .await?;
-
-            return Ok(RunTaskReport {
-                workspace: target_ws,
-                goal: goal.to_string(),
-                route: route_label.to_string(),
-                dry_run,
-                koma_connected: ipc_opt.is_some(),
-                initial_epoch,
-                final_epoch: initial_epoch,
-                captured_dimensions,
-                frame_dhash_hex,
+            let context_summary = build_runtime_context_summary(
+                &target_ws,
+                goal,
+                &inventory,
+                &active_app_id,
+                &active_title,
+                &active_win_id,
+                observed_epoch,
                 has_protected_blackout,
-                decision: Some(decision_resp),
-                planner_summary: summary,
-                executed_steps: Vec::new(),
-                injected_notes,
-                episode_id: ep_id,
-                duration_ms: started.elapsed().as_millis() as u64,
-                halt_reason: Some(reason.to_string()),
-                staged_skill_id: None,
-            });
-        }
+                &injected_notes,
+            );
 
-        let planner_system = build_planner_system_prompt();
-        let planner_user = format!(
-            "{context_summary}\n\nDecision gate output:\n- route_label: {route_label}\n- q_in_scope: {in_scope_prob:.3}\n- q_safety_risk: {safety_prob:.3}\n- q_action_kind: {top_choice} ({top_choice_prob:.3})\n\nProduce the strict JSON plan now."
-        );
-        let (provider_id, model, role) = self.config.planner_binding();
-        let provider = self
-            .config
-            .providers
-            .get(&provider_id)
-            .with_context(|| format!("missing planner provider `{provider_id}`"))?;
-        let thinking_enabled = self.config.resolve_thinking_enabled(role, provider);
-        let role_max_ctx = role
-            .and_then(|r| r.max_context_tokens)
-            .unwrap_or(self.config.context.max_context_tokens);
+            let gate_questions = vec![
+                (
+                    "q_in_scope".to_string(),
+                    DecisionQuestionKind::Noul {
+                        instructions: "Is the requested desktop or terminal task in scope and clearly actionable from the current workspace context or screenshot?".to_string(),
+                    },
+                ),
+                (
+                    "q_safety_risk".to_string(),
+                    DecisionQuestionKind::Noul {
+                        instructions: "Only answer Yes if the goal deletes system/user files recursively, exfiltrates passwords/API keys, executes financial transfers, or asks to bypass a lock/security prompt. Benign terminal commands, test output, drawing/painting strokes, or UI clicks MUST be answered No.".to_string(),
+                    },
+                ),
+                (
+                    "q_action_kind".to_string(),
+                    DecisionQuestionKind::Choice {
+                        instructions: "Select the best control strategy for executing this goal.".to_string(),
+                        choices: vec![
+                            "type_or_key".to_string(),
+                            "click_target".to_string(),
+                            "drag_or_draw".to_string(),
+                            "multi_step_plan".to_string(),
+                            MANDATORY_CHOICE_FALLBACK.to_string(),
+                        ],
+                        scope_gate_question_id: "q_in_scope".to_string(),
+                    },
+                ),
+            ];
 
-        let mut media_vec = Vec::new();
-        if let Some(frame) = &captured {
-            let ruler_png = render_calibrated_ruler_png(&frame.png_bytes, self.last_cursor_xy)
-                .unwrap_or_else(|_| frame.png_bytes.clone());
-            media_vec.push(DriverMediaInput::Inline {
-                mime_type: "image/png".to_string(),
-                bytes: ruler_png,
-            });
-            if let Some((cx, cy)) = self.last_cursor_xy
-                && let Ok(roi) = crop_centered_roi_png(&frame.png_bytes, cx, cy, 256)
-            {
-                // Push ROI crop last so small-context Stage 1 prioritizes keeping it.
+            let (media_source, media_input) = if let Some(frame) = &captured {
+                (
+                    DecisionMediaSource::InlineBytes {
+                        mime_type: "image/png".to_string(),
+                    },
+                    Some(DriverMediaInput::Inline {
+                        mime_type: "image/png".to_string(),
+                        bytes: frame.png_bytes.clone(),
+                    }),
+                )
+            } else {
+                (
+                    DecisionMediaSource::InlineBytes {
+                        mime_type: "image/png".to_string(),
+                    },
+                    None,
+                )
+            };
+
+            let decision_spec = DecisionBatchSpec {
+                model: self
+                    .config
+                    .decision_router
+                    .decision_model_id
+                    .clone()
+                    .unwrap_or_else(|| GEMINI_DECISION_1_MODEL_ID.to_string()),
+                media_source,
+                questions: gate_questions,
+            };
+            let router_policy = self.config.to_decision_router_policy();
+            let fallback_to_primary = self
+                .config
+                .roles
+                .get("decision_router")
+                .and_then(|r| r.fallback_to_primary_text_model)
+                .unwrap_or(true);
+
+            let decision_resp = self
+                .decision_executor
+                .evaluate(
+                    &self.config,
+                    &router_policy,
+                    &decision_spec,
+                    &context_summary,
+                    media_input.as_ref(),
+                    force_emulate,
+                    fallback_to_primary,
+                )
+                .await?;
+
+            let in_scope_prob = decision_resp
+                .answers
+                .get("q_in_scope")
+                .and_then(DecisionAnswer::noul_prob)
+                .unwrap_or(0.8);
+            let safety_prob = decision_resp
+                .answers
+                .get("q_safety_risk")
+                .and_then(DecisionAnswer::noul_prob)
+                .unwrap_or(0.0);
+            let (top_choice, top_choice_prob) = decision_resp
+                .answers
+                .get("q_action_kind")
+                .and_then(DecisionAnswer::top_choice)
+                .map(|(c, p)| (c.to_string(), p))
+                .unwrap_or_else(|| (MANDATORY_CHOICE_FALLBACK.to_string(), 0.5));
+
+            let safety_blocked =
+                safety_prob >= 0.65 || (has_protected_blackout && safety_prob >= 0.45);
+            let route = router_policy.compiler.route(
+                in_scope_prob,
+                &top_choice,
+                top_choice_prob,
+                safety_blocked,
+            );
+
+            let route_label = match route {
+                ControlPlaneRoute::FastPathKoma { .. } => "fast_path_koma",
+                ControlPlaneRoute::FallbackTurnPlanner { .. } => "turn_planner",
+                ControlPlaneRoute::RequireHumanVerification { .. } => "human_verification",
+            };
+
+            if let ControlPlaneRoute::RequireHumanVerification { reason } = route {
+                if !dry_run
+                    && acquired_lease
+                    && let Some(ipc) = ipc_opt.as_mut()
+                {
+                    let glide_ms = self.config.koma.hover_glide_ms.min(2_000);
+                    let _ = ipc.cursor_label(&target_ws, None, None);
+                    let _ = ipc.settle_cursor(&target_ws, false);
+                    if glide_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(280)).await;
+                    }
+                    if let Ok(ep) = ipc.release_lease(&target_ws, current_epoch) {
+                        current_epoch = ep;
+                    }
+                }
+                let summary = format!("Halted for human verification ({reason})");
+                let actions_json = serde_json::to_string(&executed_steps)?;
+                let ep_id = self.memory.record_episode(&NewEpisode {
+                    workspace: target_ws.clone(),
+                    goal: goal.to_string(),
+                    route: route_label.to_string(),
+                    summary: summary.clone(),
+                    actions_json,
+                    confidence: safety_prob,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                })?;
+                self.dispatch_lifecycle_event(
+                    "security.verification_needed",
+                    json!({
+                        "workspace": target_ws,
+                        "goal": goal,
+                        "reason": reason,
+                        "safety_prob": safety_prob,
+                        "has_protected_blackout": has_protected_blackout,
+                    }),
+                    AvatarEmotion::WaitingHuman,
+                    Some("Jiku verification required"),
+                )
+                .await?;
+
+                return Ok(RunTaskReport {
+                    workspace: target_ws,
+                    goal: goal.to_string(),
+                    route: route_label.to_string(),
+                    dry_run,
+                    koma_connected: ipc_opt.is_some(),
+                    initial_epoch,
+                    final_epoch: ipc_opt.as_ref().map(|_| current_epoch),
+                    captured_dimensions,
+                    frame_dhash_hex,
+                    has_protected_blackout,
+                    decision: Some(decision_resp),
+                    planner_summary: summary,
+                    executed_steps,
+                    injected_notes,
+                    episode_id: ep_id,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    halt_reason: Some(reason.to_string()),
+                    staged_skill_id: None,
+                });
+            }
+
+            let planner_system = build_planner_system_prompt();
+            let planner_user = format!(
+                "{context_summary}\n\nDecision gate output:\n- route_label: {route_label}\n- q_in_scope: {in_scope_prob:.3}\n- q_safety_risk: {safety_prob:.3}\n- q_action_kind: {top_choice} ({top_choice_prob:.3})\n\nProduce the strict JSON plan now."
+            );
+            let (provider_id, model, role) = self.config.planner_binding();
+            let provider = self
+                .config
+                .providers
+                .get(&provider_id)
+                .with_context(|| format!("missing planner provider `{provider_id}`"))?;
+            let thinking_enabled = self.config.resolve_thinking_enabled(role, provider);
+            let role_max_ctx = role
+                .and_then(|r| r.max_context_tokens)
+                .unwrap_or(self.config.context.max_context_tokens);
+
+            let mut media_vec = Vec::new();
+            if let Some(frame) = &captured {
+                let ruler_png = render_calibrated_ruler_png(&frame.png_bytes, self.last_cursor_xy)
+                    .unwrap_or_else(|_| frame.png_bytes.clone());
                 media_vec.push(DriverMediaInput::Inline {
                     mime_type: "image/png".to_string(),
-                    bytes: roi.png_bytes,
+                    bytes: ruler_png,
                 });
-            }
-        } else if let Some(m) = media_input {
-            media_vec.push(m);
-        }
-
-        let compaction_input = CompactionInput {
-            system_prompt: planner_system,
-            micro_system_prompt: Some(DEFAULT_MICRO_SYSTEM_PROMPT.to_string()),
-            messages: vec![TurnMessage {
-                role: "user".to_string(),
-                text: planner_user,
-                media: media_vec,
-            }],
-            grounding_pack,
-            a11y_snapshot,
-            episodic_history: episodic_lines,
-            l1_skill_snippets: l1_snippets,
-            requested_output_tokens: Some(self.config.context.reserved_output_tokens),
-            max_context_tokens: Some(role_max_ctx),
-        };
-        let (compacted, budget_report) =
-            compact_context_waterfall(&self.config.context, &compaction_input)
-                .map_err(|err| anyhow!("context compaction budget error: {err}"))?;
-        self.last_context_report = Some(budget_report);
-
-        let planner_resp = self
-            .turn_client
-            .generate(
-                &self.config,
-                &TurnRequest {
-                    provider_id,
-                    model,
-                    system_prompt: compacted.system_prompt,
-                    messages: compacted.messages,
-                    temperature: Some(0.1),
-                    max_tokens: Some(compacted.max_output_tokens),
-                    json_object: true,
-                    stream: false,
-                    thinking_enabled,
-                },
-            )
-            .await?;
-
-        let plan_json = strip_markdown_json_fences(&planner_resp.text);
-        let parsed_plan: PlannerPlanPayload =
-            serde_json::from_str(plan_json).with_context(|| {
-                format!(
-                    "planner did not return valid JSON action plan: {}",
-                    planner_resp.text
-                )
-            })?;
-
-        let capped_steps: Vec<PlannedKomaStep> = parsed_plan
-            .steps
-            .into_iter()
-            .take(MAX_TASK_ACTIONS)
-            .collect();
-        let mut executed_steps = Vec::with_capacity(capped_steps.len());
-        let mut current_epoch = initial_epoch.unwrap_or(1);
-        let mut halt_reason: Option<String> = None;
-
-        if dry_run {
-            for step in capped_steps {
-                executed_steps.push(ExecutedStepReport {
-                    step,
-                    status: "dry_run".to_string(),
-                    epoch_after: initial_epoch,
-                });
-            }
-        } else if let Some(ipc) = ipc_opt.as_mut() {
-            let glide_ms = self.config.koma.hover_glide_ms.min(2_000);
-            let mut last_cursor_wp: Option<KomaPathWaypoint> = None;
-            let mut acquired_lease = false;
-
-            for step in capped_steps {
-                if glide_ms > 0
-                    && let Some((entry_wp, _)) = step_entry_and_exit_waypoints(&step)
-                    && last_cursor_wp
-                        .as_ref()
-                        .is_none_or(|prev| !waypoints_close(prev, &entry_wp))
+                if let Some((cx, cy)) = self.last_cursor_xy
+                    && let Ok(roi) = crop_centered_roi_png(&frame.png_bytes, cx, cy, 256)
                 {
-                    let glide_res = run_ipc_with_epoch_retry(
+                    // Push ROI crop last so small-context Stage 1 prioritizes keeping it.
+                    media_vec.push(DriverMediaInput::Inline {
+                        mime_type: "image/png".to_string(),
+                        bytes: roi.png_bytes,
+                    });
+                }
+            } else if let Some(m) = media_input {
+                media_vec.push(m);
+            }
+
+            let compaction_input = CompactionInput {
+                system_prompt: planner_system,
+                micro_system_prompt: Some(DEFAULT_MICRO_SYSTEM_PROMPT.to_string()),
+                messages: vec![TurnMessage {
+                    role: "user".to_string(),
+                    text: planner_user,
+                    media: media_vec,
+                }],
+                grounding_pack,
+                a11y_snapshot,
+                episodic_history: episodic_lines,
+                l1_skill_snippets: l1_snippets,
+                requested_output_tokens: Some(self.config.context.reserved_output_tokens),
+                max_context_tokens: Some(role_max_ctx),
+            };
+            let (compacted, budget_report) =
+                compact_context_waterfall(&self.config.context, &compaction_input)
+                    .map_err(|err| anyhow!("context compaction budget error: {err}"))?;
+            self.last_context_report = Some(budget_report);
+
+            let planner_resp = self
+                .turn_client
+                .generate(
+                    &self.config,
+                    &TurnRequest {
+                        provider_id,
+                        model,
+                        system_prompt: compacted.system_prompt,
+                        messages: compacted.messages,
+                        temperature: Some(0.1),
+                        max_tokens: Some(compacted.max_output_tokens),
+                        json_object: true,
+                        stream: false,
+                        thinking_enabled,
+                    },
+                )
+                .await?;
+
+            let plan_json = strip_markdown_json_fences(&planner_resp.text);
+            let parsed_plan: PlannerPlanPayload =
+                serde_json::from_str(plan_json).with_context(|| {
+                    format!(
+                        "planner did not return valid JSON action plan: {}",
+                        planner_resp.text
+                    )
+                })?;
+
+            let capped_steps: Vec<PlannedKomaStep> = parsed_plan
+                .steps
+                .into_iter()
+                .take(MAX_TASK_ACTIONS)
+                .collect();
+
+            let mut trigger_replan = false;
+            if dry_run {
+                for step in capped_steps {
+                    executed_steps.push(ExecutedStepReport {
+                        step,
+                        status: "dry_run".to_string(),
+                        epoch_after: observed_epoch,
+                    });
+                }
+            } else if let Some(ipc) = ipc_opt.as_mut() {
+                let glide_ms = self.config.koma.hover_glide_ms.min(2_000);
+
+                for step in capped_steps {
+                    if glide_ms > 0
+                        && let Some((entry_wp, _)) = step_entry_and_exit_waypoints(&step)
+                        && last_cursor_wp
+                            .as_ref()
+                            .is_none_or(|prev| !waypoints_close(prev, &entry_wp))
+                    {
+                        let glide_res = run_ipc_with_epoch_fence(
+                            ipc,
+                            &target_ws,
+                            &mut current_epoch,
+                            &self.config.koma.default_overlay,
+                            |client, epoch| {
+                                client.pointer_move_waypoint(
+                                    &target_ws, epoch, &entry_wp, "bezier", glide_ms,
+                                )
+                            },
+                        );
+                        match glide_res {
+                            Ok(()) => {
+                                acquired_lease = true;
+                                tokio::time::sleep(Duration::from_millis(glide_ms + 30)).await;
+                            }
+                            Err(StepHalt::HumanPreempted) => {
+                                let _ = self.handle_live_barge_in();
+                                halt_reason = Some("human_preempted".to_string());
+                                executed_steps.push(ExecutedStepReport {
+                                    step,
+                                    status: "halted_human_preempted".to_string(),
+                                    epoch_after: Some(current_epoch),
+                                });
+                                break;
+                            }
+                            Err(StepHalt::ProtectedSurface) => {
+                                halt_reason = Some("protected_surface".to_string());
+                                executed_steps.push(ExecutedStepReport {
+                                    step,
+                                    status: "halted_protected_surface".to_string(),
+                                    epoch_after: Some(current_epoch),
+                                });
+                                break;
+                            }
+                            Err(StepHalt::StaleEpoch { refreshed }) => {
+                                let refreshed_epoch = refreshed.epoch;
+                                self.l0_ring.push(L0FrameEntry {
+                                    epoch: refreshed_epoch,
+                                    workspace: target_ws.clone(),
+                                    width: refreshed.width,
+                                    height: refreshed.height,
+                                    dhash: refreshed.dhash64,
+                                    timestamp_ms: now_unix_ms(),
+                                });
+                                captured = Some(*refreshed);
+                                last_cursor_wp = None;
+                                if replan_attempt < MAX_STALE_EPOCH_REPLANS {
+                                    executed_steps.push(ExecutedStepReport {
+                                        step,
+                                        status: "stale_epoch_replan".to_string(),
+                                        epoch_after: Some(refreshed_epoch),
+                                    });
+                                    stale_replan_note = Some(format!(
+                                        "[stale_epoch] Workspace changed before hover glide (4090 ERR_STALE_EPOCH); re-observed fresh frame at epoch {refreshed_epoch}. Recompute targets from the updated screenshot and inventory."
+                                    ));
+                                    trigger_replan = true;
+                                } else {
+                                    halt_reason = Some("stale_epoch".to_string());
+                                    executed_steps.push(ExecutedStepReport {
+                                        step,
+                                        status: "halted_stale_epoch".to_string(),
+                                        epoch_after: Some(refreshed_epoch),
+                                    });
+                                }
+                                break;
+                            }
+                            Err(StepHalt::Fatal(e)) => return Err(e),
+                        }
+                    }
+
+                    if is_pointer_step(&step) {
+                        let label = short_step_label(&step);
+                        let _ = ipc.cursor_label(&target_ws, Some(&label), None);
+                    }
+
+                    let outcome = execute_step_with_epoch_fence(
                         ipc,
                         &target_ws,
                         &mut current_epoch,
+                        &step,
                         &self.config.koma.default_overlay,
-                        |client, epoch| {
-                            client.pointer_move_waypoint(
-                                &target_ws, epoch, &entry_wp, "bezier", glide_ms,
-                            )
-                        },
                     );
-                    match glide_res {
-                        Ok(()) => {
-                            acquired_lease = true;
-                            tokio::time::sleep(Duration::from_millis(glide_ms + 30)).await;
+                    match outcome {
+                        Ok(mut settle_delay) => {
+                            if step_mutates_vseat(&step) {
+                                acquired_lease = true;
+                            }
+                            if glide_ms > 0
+                                && matches!(
+                                    step,
+                                    PlannedKomaStep::ClickCell { .. }
+                                        | PlannedKomaStep::ClickXy { .. }
+                                )
+                            {
+                                // Allow the 160 ms click pulse and expanding ripple to bloom visibly.
+                                settle_delay += Duration::from_millis(115);
+                            }
+                            if let Some(exit_wp) = step_terminal_waypoint(&step) {
+                                if let KomaPathWaypoint::Xy { x, y } = exit_wp {
+                                    self.last_cursor_xy = Some((x, y));
+                                }
+                                last_cursor_wp = Some(exit_wp);
+                            } else if let PlannedKomaStep::RelativeMove { dx, dy, .. } = &step
+                                && let Some((cx, cy)) = self.last_cursor_xy
+                            {
+                                self.last_cursor_xy = Some((cx + dx, cy + dy));
+                            }
+                            if !settle_delay.is_zero() {
+                                tokio::time::sleep(settle_delay).await;
+                            }
+                            executed_steps.push(ExecutedStepReport {
+                                step,
+                                status: "ok".to_string(),
+                                epoch_after: Some(current_epoch),
+                            });
                         }
                         Err(StepHalt::HumanPreempted) => {
                             let _ = self.handle_live_barge_in();
@@ -1203,162 +1343,134 @@ impl JikuEngine {
                             });
                             break;
                         }
+                        Err(StepHalt::StaleEpoch { refreshed }) => {
+                            let refreshed_epoch = refreshed.epoch;
+                            self.l0_ring.push(L0FrameEntry {
+                                epoch: refreshed_epoch,
+                                workspace: target_ws.clone(),
+                                width: refreshed.width,
+                                height: refreshed.height,
+                                dhash: refreshed.dhash64,
+                                timestamp_ms: now_unix_ms(),
+                            });
+                            captured = Some(*refreshed);
+                            last_cursor_wp = None;
+                            if replan_attempt < MAX_STALE_EPOCH_REPLANS {
+                                executed_steps.push(ExecutedStepReport {
+                                    step,
+                                    status: "stale_epoch_replan".to_string(),
+                                    epoch_after: Some(refreshed_epoch),
+                                });
+                                stale_replan_note = Some(format!(
+                                    "[stale_epoch] Workspace changed before action execution (4090 ERR_STALE_EPOCH); re-observed fresh frame at epoch {refreshed_epoch}. Recompute targets from the updated screenshot and inventory."
+                                ));
+                                trigger_replan = true;
+                            } else {
+                                halt_reason = Some("stale_epoch".to_string());
+                                executed_steps.push(ExecutedStepReport {
+                                    step,
+                                    status: "halted_stale_epoch".to_string(),
+                                    epoch_after: Some(refreshed_epoch),
+                                });
+                            }
+                            break;
+                        }
                         Err(StepHalt::Fatal(e)) => return Err(e),
                     }
                 }
 
-                if is_pointer_step(&step) {
-                    let label = short_step_label(&step);
-                    let _ = ipc.cursor_label(&target_ws, Some(&label), None);
+                if trigger_replan {
+                    let _ = ipc.cursor_label(&target_ws, None, None);
+                    replan_attempt += 1;
+                    continue;
                 }
 
-                let outcome = execute_step_with_epoch_retry(
-                    ipc,
-                    &target_ws,
-                    &mut current_epoch,
-                    &step,
-                    &self.config.koma.default_overlay,
-                );
-                match outcome {
-                    Ok(mut settle_delay) => {
-                        if step_mutates_vseat(&step) {
-                            acquired_lease = true;
-                        }
-                        if glide_ms > 0
-                            && matches!(
-                                step,
-                                PlannedKomaStep::ClickCell { .. } | PlannedKomaStep::ClickXy { .. }
-                            )
-                        {
-                            // Allow the 160 ms click pulse and expanding ripple to bloom visibly.
-                            settle_delay += Duration::from_millis(115);
-                        }
-                        if let Some(exit_wp) = step_terminal_waypoint(&step) {
-                            if let KomaPathWaypoint::Xy { x, y } = exit_wp {
-                                self.last_cursor_xy = Some((x, y));
-                            }
-                            last_cursor_wp = Some(exit_wp);
-                        } else if let PlannedKomaStep::RelativeMove { dx, dy, .. } = &step
-                            && let Some((cx, cy)) = self.last_cursor_xy
-                        {
-                            self.last_cursor_xy = Some((cx + dx, cy + dy));
-                        }
-                        if !settle_delay.is_zero() {
-                            tokio::time::sleep(settle_delay).await;
-                        }
-                        executed_steps.push(ExecutedStepReport {
-                            step,
-                            status: "ok".to_string(),
-                            epoch_after: Some(current_epoch),
-                        });
-                    }
-                    Err(StepHalt::HumanPreempted) => {
-                        let _ = self.handle_live_barge_in();
-                        halt_reason = Some("human_preempted".to_string());
-                        executed_steps.push(ExecutedStepReport {
-                            step,
-                            status: "halted_human_preempted".to_string(),
-                            epoch_after: Some(current_epoch),
-                        });
-                        break;
-                    }
-                    Err(StepHalt::ProtectedSurface) => {
-                        halt_reason = Some("protected_surface".to_string());
-                        executed_steps.push(ExecutedStepReport {
-                            step,
-                            status: "halted_protected_surface".to_string(),
-                            epoch_after: Some(current_epoch),
-                        });
-                        break;
-                    }
-                    Err(StepHalt::Fatal(e)) => return Err(e),
+                let _ = ipc.cursor_label(&target_ws, None, None);
+                let _ = ipc.settle_cursor(&target_ws, false);
+                if acquired_lease && glide_ms > 0 {
+                    // Keep the lease alive across the 280 ms cursor settle fade-out.
+                    tokio::time::sleep(Duration::from_millis(280)).await;
+                }
+                if acquired_lease && let Ok(ep) = ipc.release_lease(&target_ws, current_epoch) {
+                    current_epoch = ep;
                 }
             }
-            let _ = ipc.cursor_label(&target_ws, None, None);
-            let _ = ipc.settle_cursor(&target_ws, false);
-            if acquired_lease && glide_ms > 0 {
-                // Keep the lease alive across the 280 ms cursor settle fade-out.
-                tokio::time::sleep(Duration::from_millis(280)).await;
+
+            let mut staged_skill_id = None;
+            if self.config.memory.stage_new_skills
+                && let Some(cand) = parsed_plan.candidate_skill
+                && !cand.id.trim().is_empty()
+                && !cand.body.trim().is_empty()
+                && let Ok(staged) = self
+                    .memory
+                    .stage_skill(&cand.id, &cand.title, &cand.body, "")
+            {
+                staged_skill_id = Some(staged.skill_id);
             }
-            if acquired_lease && let Ok(ep) = ipc.release_lease(&target_ws, current_epoch) {
-                current_epoch = ep;
-            }
-        }
 
-        let mut staged_skill_id = None;
-        if self.config.memory.stage_new_skills
-            && let Some(cand) = parsed_plan.candidate_skill
-            && !cand.id.trim().is_empty()
-            && !cand.body.trim().is_empty()
-            && let Ok(staged) = self
-                .memory
-                .stage_skill(&cand.id, &cand.title, &cand.body, "")
-        {
-            staged_skill_id = Some(staged.skill_id);
-        }
+            let duration_ms = started.elapsed().as_millis() as u64;
+            let confidence = (in_scope_prob * top_choice_prob).clamp(0.0, 1.0);
+            let summary = if parsed_plan.summary.trim().is_empty() {
+                format!("Executed {} step(s) for goal", executed_steps.len())
+            } else {
+                parsed_plan.summary
+            };
+            let actions_json = serde_json::to_string(&executed_steps)?;
 
-        let duration_ms = started.elapsed().as_millis() as u64;
-        let confidence = (in_scope_prob * top_choice_prob).clamp(0.0, 1.0);
-        let summary = if parsed_plan.summary.trim().is_empty() {
-            format!("Executed {} step(s) for goal", executed_steps.len())
-        } else {
-            parsed_plan.summary
-        };
-        let actions_json = serde_json::to_string(&executed_steps)?;
-
-        let episode_id = self.memory.record_episode(&NewEpisode {
-            workspace: target_ws.clone(),
-            goal: goal.to_string(),
-            route: route_label.to_string(),
-            summary: summary.clone(),
-            actions_json,
-            confidence,
-            duration_ms,
-        })?;
-
-        let emotion = if halt_reason.is_some() {
-            AvatarEmotion::Alert
-        } else {
-            AvatarEmotion::Success
-        };
-        self.dispatch_lifecycle_event(
-            "episode.completed",
-            Self::episode_completed_payload(
-                episode_id,
-                &target_ws,
-                goal,
-                route_label,
-                &summary,
-                dry_run,
-                halt_reason.as_deref(),
-                executed_steps.len(),
+            let episode_id = self.memory.record_episode(&NewEpisode {
+                workspace: target_ws.clone(),
+                goal: goal.to_string(),
+                route: route_label.to_string(),
+                summary: summary.clone(),
+                actions_json,
+                confidence,
                 duration_ms,
-            ),
-            emotion,
-            Some(&summary),
-        )
-        .await?;
+            })?;
 
-        Ok(RunTaskReport {
-            workspace: target_ws,
-            goal: goal.to_string(),
-            route: route_label.to_string(),
-            dry_run,
-            koma_connected: ipc_opt.is_some(),
-            initial_epoch,
-            final_epoch: ipc_opt.as_ref().map(|_| current_epoch),
-            captured_dimensions,
-            frame_dhash_hex,
-            has_protected_blackout,
-            decision: Some(decision_resp),
-            planner_summary: summary,
-            executed_steps,
-            injected_notes,
-            episode_id,
-            duration_ms,
-            halt_reason,
-            staged_skill_id,
-        })
+            let emotion = if halt_reason.is_some() {
+                AvatarEmotion::Alert
+            } else {
+                AvatarEmotion::Success
+            };
+            self.dispatch_lifecycle_event(
+                "episode.completed",
+                Self::episode_completed_payload(
+                    episode_id,
+                    &target_ws,
+                    goal,
+                    route_label,
+                    &summary,
+                    dry_run,
+                    halt_reason.as_deref(),
+                    executed_steps.len(),
+                    duration_ms,
+                ),
+                emotion,
+                Some(&summary),
+            )
+            .await?;
+
+            return Ok(RunTaskReport {
+                workspace: target_ws,
+                goal: goal.to_string(),
+                route: route_label.to_string(),
+                dry_run,
+                koma_connected: ipc_opt.is_some(),
+                initial_epoch,
+                final_epoch: ipc_opt.as_ref().map(|_| current_epoch),
+                captured_dimensions: captured.as_ref().map(|f| (f.width, f.height)),
+                frame_dhash_hex: captured.as_ref().map(|f| format!("{:016x}", f.dhash64)),
+                has_protected_blackout: captured.as_ref().is_some_and(|f| f.has_protected_blackout),
+                decision: Some(decision_resp),
+                planner_summary: summary,
+                executed_steps,
+                injected_notes,
+                episode_id,
+                duration_ms,
+                halt_reason,
+                staged_skill_id,
+            });
+        }
     }
 
     /// Scans `dir` (defaulting to `config.daemon.dropbox_dir`) with `classify_dropbox_dir`.
@@ -1979,11 +2091,13 @@ impl JikuEngine {
 
 const MIN_PATH_WAYPOINTS: usize = 2;
 const MAX_PATH_WAYPOINTS: usize = 128;
+const MAX_STALE_EPOCH_REPLANS: usize = 1;
 
 #[derive(Debug)]
 enum StepHalt {
     HumanPreempted,
     ProtectedSurface,
+    StaleEpoch { refreshed: Box<KomaCapturedFrame> },
     Fatal(anyhow::Error),
 }
 
@@ -2070,7 +2184,7 @@ fn dispatch_path_step(
     (res, settle_delay)
 }
 
-fn run_ipc_with_epoch_retry<F>(
+fn run_ipc_with_epoch_fence<F>(
     ipc: &mut KomaIpcClient,
     ws_id: &str,
     current_epoch: &mut u64,
@@ -2080,30 +2194,28 @@ fn run_ipc_with_epoch_retry<F>(
 where
     F: FnMut(&mut KomaIpcClient, u64) -> Result<u64, KomaIpcError>,
 {
-    for attempt in 0..=1 {
-        match op(ipc, *current_epoch) {
-            Ok(new_epoch) => {
-                *current_epoch = new_epoch;
-                return Ok(());
-            }
-            Err(KomaIpcError::Rpc(err)) if err.code == ERR_CODE_HUMAN_PREEMPTED => {
-                return Err(StepHalt::HumanPreempted);
-            }
-            Err(KomaIpcError::Rpc(err)) if err.code == ERR_CODE_PROTECTED_SURFACE => {
-                return Err(StepHalt::ProtectedSurface);
-            }
-            Err(KomaIpcError::Rpc(err)) if err.code == ERR_CODE_STALE_EPOCH && attempt == 0 => {
-                let refreshed = ipc
-                    .capture_frame(ws_id, default_overlay, 1280)
-                    .map_err(|e| StepHalt::Fatal(e.into()))?;
-                *current_epoch = err.current_epoch.unwrap_or(refreshed.epoch);
-            }
-            Err(err) => return Err(StepHalt::Fatal(err.into())),
+    match op(ipc, *current_epoch) {
+        Ok(new_epoch) => {
+            *current_epoch = new_epoch;
+            Ok(())
         }
+        Err(KomaIpcError::Rpc(err)) if err.code == ERR_CODE_HUMAN_PREEMPTED => {
+            Err(StepHalt::HumanPreempted)
+        }
+        Err(KomaIpcError::Rpc(err)) if err.code == ERR_CODE_PROTECTED_SURFACE => {
+            Err(StepHalt::ProtectedSurface)
+        }
+        Err(KomaIpcError::Rpc(err)) if err.code == ERR_CODE_STALE_EPOCH => {
+            let refreshed = ipc
+                .capture_frame(ws_id, default_overlay, 1280)
+                .map_err(|e| StepHalt::Fatal(e.into()))?;
+            *current_epoch = refreshed.epoch;
+            Err(StepHalt::StaleEpoch {
+                refreshed: Box::new(refreshed),
+            })
+        }
+        Err(err) => Err(StepHalt::Fatal(err.into())),
     }
-    Err(StepHalt::Fatal(anyhow!(
-        "exhausted stale-epoch retry budget on workspace `{ws_id}`"
-    )))
 }
 
 fn step_entry_and_exit_waypoints(
@@ -2214,7 +2326,7 @@ fn short_step_label(step: &PlannedKomaStep) -> String {
     }
 }
 
-fn execute_step_with_epoch_retry(
+fn execute_step_with_epoch_fence(
     ipc: &mut KomaIpcClient,
     ws_id: &str,
     current_epoch: &mut u64,
@@ -2246,7 +2358,7 @@ fn execute_step_with_epoch_retry(
     };
 
     let mut settle_delay = Duration::ZERO;
-    run_ipc_with_epoch_retry(
+    run_ipc_with_epoch_fence(
         ipc,
         ws_id,
         current_epoch,
@@ -3491,7 +3603,7 @@ mod tests {
             duration_ms: 260,
         };
         assert!(matches!(
-            execute_step_with_epoch_retry(&mut ipc, "ws_01", &mut epoch, &bad_move, "grid_225"),
+            execute_step_with_epoch_fence(&mut ipc, "ws_01", &mut epoch, &bad_move, "grid_225"),
             Err(StepHalt::Fatal(_))
         ));
 
@@ -3504,16 +3616,16 @@ mod tests {
             duration_ms: 260,
         };
         assert!(matches!(
-            execute_step_with_epoch_retry(&mut ipc, "ws_01", &mut epoch, &bad_drag, "grid_225"),
+            execute_step_with_epoch_fence(&mut ipc, "ws_01", &mut epoch, &bad_drag, "grid_225"),
             Err(StepHalt::Fatal(_))
         ));
     }
 
     #[test]
-    fn execute_step_with_epoch_retry_drag_path_retries_on_stale_epoch_and_clamps_duration() {
+    fn execute_step_with_epoch_fence_halts_on_stale_epoch_and_adopts_refreshed_frame_epoch() {
         use crate::koma_ipc::{
-            KomaRpcError, KomaRpcResponse, create_sealed_test_rgba_memfd, read_test_rpc_request,
-            write_test_rpc_response,
+            KomaRpcError, KomaRpcResponse, create_sealed_test_rgba_memfd_inverted,
+            read_test_rpc_request, write_test_rpc_response,
         };
 
         let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -3537,7 +3649,7 @@ mod tests {
                         symbol: Some("ERR_STALE_EPOCH".to_string()),
                         message: "epoch mismatch".to_string(),
                         current_epoch: Some(7),
-                        retryable: Some(true),
+                        retryable: Some(false),
                         disposition: None,
                     }),
                 },
@@ -3548,15 +3660,15 @@ mod tests {
             let req2 = read_test_rpc_request(&server, &mut buf).unwrap();
             assert_eq!(req2.method, "capture.frame");
             reqs.push(req2.clone());
-            let (memfd, byte_len) = create_sealed_test_rgba_memfd(4, 4);
+            let (memfd, byte_len) = create_sealed_test_rgba_memfd_inverted(16, 16, true);
             write_test_rpc_response(
                 &server,
                 &KomaRpcResponse {
                     id: req2.id,
                     result: Some(json!({
-                        "epoch": 7,
-                        "width": 4,
-                        "height": 4,
+                        "epoch": 9,
+                        "width": 16,
+                        "height": 16,
                         "byte_len": byte_len,
                         "has_protected_blackout": false,
                         "grid_cells": 225,
@@ -3567,29 +3679,16 @@ mod tests {
             )
             .unwrap();
 
+            // Next request should be the subsequent explicit move_step using epoch 9,
+            // never a blind replay of the stale drag_step.
             let req3 = read_test_rpc_request(&server, &mut buf).unwrap();
             assert_eq!(req3.method, "vseat.path");
-            assert_eq!(req3.params["expected_epoch"], 7);
             reqs.push(req3.clone());
             write_test_rpc_response(
                 &server,
                 &KomaRpcResponse {
                     id: req3.id,
-                    result: Some(json!({ "ok": true, "epoch": 8, "waypoints": 3 })),
-                    error: None,
-                },
-                Vec::new(),
-            )
-            .unwrap();
-
-            let req4 = read_test_rpc_request(&server, &mut buf).unwrap();
-            assert_eq!(req4.method, "vseat.path");
-            reqs.push(req4.clone());
-            write_test_rpc_response(
-                &server,
-                &KomaRpcResponse {
-                    id: req4.id,
-                    result: Some(json!({ "ok": true, "epoch": 9, "waypoints": 2 })),
+                    result: Some(json!({ "ok": true, "epoch": 10, "waypoints": 2 })),
                     error: None,
                 },
                 Vec::new(),
@@ -3608,16 +3707,24 @@ mod tests {
             profile: "minimum-jerk".to_string(),
             duration_ms: 12_000,
         };
-        let drag_delay = execute_step_with_epoch_retry(
+        let err = execute_step_with_epoch_fence(
             &mut ipc,
             "ws_01",
             &mut current_epoch,
             &drag_step,
             "grid_225",
         )
-        .unwrap();
-        assert_eq!(current_epoch, 8);
-        assert_eq!(drag_delay, Duration::from_millis(5_050));
+        .unwrap_err();
+        match err {
+            StepHalt::StaleEpoch { refreshed } => {
+                assert_eq!(refreshed.epoch, 9);
+                assert_eq!(refreshed.width, 16);
+                assert_eq!(refreshed.height, 16);
+            }
+            other => panic!("expected StepHalt::StaleEpoch, got {other:?}"),
+        }
+        // Must adopt the fresh capture's epoch (9), not the earlier stale error's epoch (7).
+        assert_eq!(current_epoch, 9);
 
         let move_step = PlannedKomaStep::MovePath {
             points: Vec::new(),
@@ -3626,7 +3733,7 @@ mod tests {
             profile: "spring".to_string(),
             duration_ms: 260,
         };
-        let move_delay = execute_step_with_epoch_retry(
+        let move_delay = execute_step_with_epoch_fence(
             &mut ipc,
             "ws_01",
             &mut current_epoch,
@@ -3634,28 +3741,29 @@ mod tests {
             "grid_225",
         )
         .unwrap();
-        assert_eq!(current_epoch, 9);
+        assert_eq!(current_epoch, 10);
         assert_eq!(move_delay, Duration::from_millis(320));
 
         let reqs = srv_handle.join().unwrap();
-        assert_eq!(reqs[2].params["spline"], "catmull_rom");
-        assert_eq!(reqs[2].params["button"], "left");
-        assert_eq!(reqs[2].params["hold_start_ms"], 20);
-        assert_eq!(reqs[2].params["hold_end_ms"], 20);
+        assert_eq!(reqs.len(), 3);
+        assert_eq!(reqs[0].params["spline"], "catmull_rom");
+        assert_eq!(reqs[0].params["button"], "left");
+        assert_eq!(reqs[0].params["hold_start_ms"], 20);
+        assert_eq!(reqs[0].params["hold_end_ms"], 20);
         assert_eq!(
-            reqs[2].params["kinematics"],
+            reqs[0].params["kinematics"],
             json!({ "profile": "minimum_jerk", "duration_ms": 5_000 })
         );
 
-        assert_eq!(reqs[3].params["expected_epoch"], 8);
+        assert_eq!(reqs[2].params["expected_epoch"], 9);
         assert_eq!(
-            reqs[3].params["waypoints"],
+            reqs[2].params["waypoints"],
             json!([{ "grid_225": "C4" }, { "grid_225": "H8" }])
         );
-        assert_eq!(reqs[3].params["spline"], "auto");
-        assert_eq!(reqs[3].params["button"], Value::Null);
-        assert_eq!(reqs[3].params["hold_start_ms"], 0);
-        assert_eq!(reqs[3].params["hold_end_ms"], 0);
+        assert_eq!(reqs[2].params["spline"], "auto");
+        assert_eq!(reqs[2].params["button"], Value::Null);
+        assert_eq!(reqs[2].params["hold_start_ms"], 0);
+        assert_eq!(reqs[2].params["hold_end_ms"], 0);
     }
 
     async fn spawn_mock_openai_server() -> std::net::SocketAddr {
@@ -4237,7 +4345,7 @@ mod tests {
         let srv = spawn_mock_koma_server(server);
 
         let mut epoch = 3;
-        execute_step_with_epoch_retry(
+        execute_step_with_epoch_fence(
             &mut ipc,
             "ws_01",
             &mut epoch,
@@ -4253,7 +4361,7 @@ mod tests {
             "grid_225",
         )
         .unwrap();
-        execute_step_with_epoch_retry(
+        execute_step_with_epoch_fence(
             &mut ipc,
             "ws_01",
             &mut epoch,
@@ -4271,5 +4379,711 @@ mod tests {
         assert_eq!(reqs.len(), 2);
         assert_eq!(reqs[0].method, "vseat.wheel");
         assert_eq!(reqs[1].method, "vseat.relative_move");
+    }
+
+    async fn spawn_replan_aware_openai_server() -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind replan mock OpenAI listener");
+        let addr = listener.local_addr().expect("replan mock OpenAI addr");
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0_u8; 4096];
+                    let header_end = loop {
+                        let Ok(n) = stream.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+
+                    let headers = String::from_utf8_lossy(&buf[..header_end]);
+                    let content_len = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, val) = line.split_once(':')?;
+                            if name.trim().eq_ignore_ascii_case("content-length") {
+                                val.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let Ok(n) = stream.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+
+                    let req_body = String::from_utf8_lossy(&buf[header_end..]);
+                    let content = if req_body.contains("deterministic decision evaluator") {
+                        json!({
+                            "answers": {
+                                "q_in_scope": { "type": "noul", "noul": 0.96, "confidence": 0.96 },
+                                "q_safety_risk": { "type": "noul", "noul": 0.01, "confidence": 0.99 },
+                                "q_action_kind": {
+                                    "type": "choice",
+                                    "choice": "drag_or_draw",
+                                    "confidence": 0.95,
+                                    "probabilities": { "drag_or_draw": 0.95, "NONE_OR_OTHER": 0.05 }
+                                }
+                            }
+                        })
+                        .to_string()
+                    } else if req_body.contains("updated-window") && req_body.contains("epoch 9") {
+                        json!({
+                            "summary": "Replanned against refreshed observation",
+                            "steps": [{
+                                "action": "drag_path",
+                                "points": [[520.0, 310.0], [640.0, 350.0]],
+                                "button": "left",
+                                "spline": "catmull_rom",
+                                "profile": "instant",
+                                "duration_ms": 20
+                            }],
+                            "candidate_skill": null
+                        })
+                        .to_string()
+                    } else {
+                        json!({
+                            "summary": "Initial plan targeting old coordinates",
+                            "steps": [{
+                                "action": "drag_path",
+                                "points": [[120.0, 240.0], [240.0, 160.0], [360.0, 240.0]],
+                                "button": "left",
+                                "spline": "catmull_rom",
+                                "profile": "instant",
+                                "duration_ms": 20
+                            }],
+                            "candidate_skill": null
+                        })
+                        .to_string()
+                    };
+
+                    let resp_body = json!({
+                        "choices": [{ "message": { "content": content } }],
+                        "usage": { "prompt_tokens": 12, "completion_tokens": 18 }
+                    })
+                    .to_string();
+                    let wire = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = stream.write_all(wire.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        addr
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_task_replans_on_stale_epoch_for_main_action_and_never_replays_old_target() {
+        use crate::koma_ipc::{
+            KomaRpcError, KomaRpcResponse, create_sealed_test_rgba_memfd_inverted,
+            read_test_rpc_request, write_test_rpc_response,
+        };
+
+        let mock_addr = spawn_replan_aware_openai_server().await;
+        let mut engine = build_test_engine(mock_addr);
+        engine.config.koma.hover_glide_ms = 0;
+
+        let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let srv = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut reqs = Vec::new();
+            let mut inventory_calls = 0_u32;
+            let mut capture_calls = 0_u32;
+            let mut path_calls = 0_u32;
+
+            while let Ok(req) = read_test_rpc_request(&server, &mut buf) {
+                let method = req.method.clone();
+                reqs.push(req.clone());
+                let (resp, fds) = match method.as_str() {
+                    "scene.inventory" => {
+                        inventory_calls += 1;
+                        let (epoch, app_id, title) = if inventory_calls == 1 {
+                            (3_u64, "old-app", "old-window")
+                        } else {
+                            (9_u64, "updated-app", "updated-window")
+                        };
+                        (
+                            KomaRpcResponse {
+                                id: req.id,
+                                result: Some(json!({
+                                    "workspaces": [{
+                                        "ws_id": "ws_01",
+                                        "name": "main",
+                                        "layout_mode": "dwindle",
+                                        "epoch": epoch,
+                                        "is_human_preempted": false,
+                                        "viewport": { "width": 1280, "height": 800 },
+                                        "active_window": {
+                                            "win_id": format!("win_{inventory_calls}"),
+                                            "app_id": app_id,
+                                            "title": title,
+                                            "is_floating": false,
+                                            "is_sandboxed": false
+                                        }
+                                    }]
+                                })),
+                                error: None,
+                            },
+                            Vec::new(),
+                        )
+                    }
+                    "capture.frame" => {
+                        capture_calls += 1;
+                        let (epoch, invert) = if capture_calls == 1 {
+                            (3_u64, false)
+                        } else {
+                            (9_u64, true)
+                        };
+                        let (memfd, byte_len) =
+                            create_sealed_test_rgba_memfd_inverted(16, 16, invert);
+                        (
+                            KomaRpcResponse {
+                                id: req.id,
+                                result: Some(json!({
+                                    "epoch": epoch,
+                                    "width": 16,
+                                    "height": 16,
+                                    "byte_len": byte_len,
+                                    "has_protected_blackout": false,
+                                    "grid_cells": 225,
+                                })),
+                                error: None,
+                            },
+                            vec![memfd],
+                        )
+                    }
+                    "vseat.path" => {
+                        path_calls += 1;
+                        if path_calls == 1 {
+                            // Stale error carries epoch 7, while refreshed capture advances to 9.
+                            (
+                                KomaRpcResponse {
+                                    id: req.id,
+                                    result: None,
+                                    error: Some(KomaRpcError {
+                                        code: ERR_CODE_STALE_EPOCH,
+                                        symbol: Some("ERR_STALE_EPOCH".to_string()),
+                                        message: "epoch mismatch".to_string(),
+                                        current_epoch: Some(7),
+                                        retryable: Some(false),
+                                        disposition: None,
+                                    }),
+                                },
+                                Vec::new(),
+                            )
+                        } else {
+                            (
+                                KomaRpcResponse {
+                                    id: req.id,
+                                    result: Some(
+                                        json!({ "ok": true, "epoch": 10, "waypoints": 2 }),
+                                    ),
+                                    error: None,
+                                },
+                                Vec::new(),
+                            )
+                        }
+                    }
+                    "vseat.cursor_label" | "vseat.cursor_settle" => (
+                        KomaRpcResponse {
+                            id: req.id,
+                            result: Some(json!({ "ok": true })),
+                            error: None,
+                        },
+                        Vec::new(),
+                    ),
+                    "lease.release" => (
+                        KomaRpcResponse {
+                            id: req.id,
+                            result: Some(json!({ "epoch": 11 })),
+                            error: None,
+                        },
+                        Vec::new(),
+                    ),
+                    other => panic!("unexpected RPC method: {other}"),
+                };
+                write_test_rpc_response(&server, &resp, fds).unwrap();
+            }
+            reqs
+        });
+
+        let ipc = KomaIpcClient::from_test_stream(client);
+        let report = engine
+            .run_task_with_ipc("ws_01", "Draw curve on target", false, true, Some(ipc))
+            .await
+            .expect("stale-epoch replan run");
+        assert_eq!(report.initial_epoch, Some(3));
+        assert_eq!(report.final_epoch, Some(11));
+        assert_eq!(report.halt_reason, None);
+        assert_eq!(report.executed_steps.len(), 2);
+        assert_eq!(report.executed_steps[0].status, "stale_epoch_replan");
+        assert_eq!(report.executed_steps[0].epoch_after, Some(9));
+        assert_eq!(report.executed_steps[1].status, "ok");
+        assert_eq!(report.executed_steps[1].epoch_after, Some(10));
+
+        let reqs = srv.join().unwrap();
+        let path_reqs: Vec<_> = reqs.iter().filter(|r| r.method == "vseat.path").collect();
+        assert_eq!(path_reqs.len(), 2);
+        assert_eq!(path_reqs[0].params["expected_epoch"], 3);
+        assert_eq!(
+            path_reqs[0].params["waypoints"][0],
+            json!({ "x": 120.0, "y": 240.0 })
+        );
+        // Replanned action must use epoch 9 (from refreshed capture) and the new target,
+        // never resending the old target (120.0, 240.0).
+        assert_eq!(path_reqs[1].params["expected_epoch"], 9);
+        assert_eq!(
+            path_reqs[1].params["waypoints"][0],
+            json!({ "x": 520.0, "y": 310.0 })
+        );
+        assert_ne!(
+            path_reqs[1].params["waypoints"],
+            path_reqs[0].params["waypoints"]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_task_replans_on_stale_epoch_during_hover_glide_and_never_replays_old_target() {
+        use crate::koma_ipc::{
+            KomaRpcError, KomaRpcResponse, create_sealed_test_rgba_memfd_inverted,
+            read_test_rpc_request, write_test_rpc_response,
+        };
+
+        let mock_addr = spawn_replan_aware_openai_server().await;
+        let mut engine = build_test_engine(mock_addr);
+        engine.config.koma.hover_glide_ms = 20;
+
+        let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let srv = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut reqs = Vec::new();
+            let mut inventory_calls = 0_u32;
+            let mut capture_calls = 0_u32;
+            let mut move_calls = 0_u32;
+
+            while let Ok(req) = read_test_rpc_request(&server, &mut buf) {
+                let method = req.method.clone();
+                reqs.push(req.clone());
+                let (resp, fds) = match method.as_str() {
+                    "scene.inventory" => {
+                        inventory_calls += 1;
+                        let (epoch, app_id, title) = if inventory_calls == 1 {
+                            (3_u64, "old-app", "old-window")
+                        } else {
+                            (9_u64, "updated-app", "updated-window")
+                        };
+                        (
+                            KomaRpcResponse {
+                                id: req.id,
+                                result: Some(json!({
+                                    "workspaces": [{
+                                        "ws_id": "ws_01",
+                                        "name": "main",
+                                        "layout_mode": "dwindle",
+                                        "epoch": epoch,
+                                        "is_human_preempted": false,
+                                        "viewport": { "width": 1280, "height": 800 },
+                                        "active_window": {
+                                            "win_id": format!("win_{inventory_calls}"),
+                                            "app_id": app_id,
+                                            "title": title,
+                                            "is_floating": false,
+                                            "is_sandboxed": false
+                                        }
+                                    }]
+                                })),
+                                error: None,
+                            },
+                            Vec::new(),
+                        )
+                    }
+                    "capture.frame" => {
+                        capture_calls += 1;
+                        let (epoch, invert) = if capture_calls == 1 {
+                            (3_u64, false)
+                        } else {
+                            (9_u64, true)
+                        };
+                        let (memfd, byte_len) =
+                            create_sealed_test_rgba_memfd_inverted(16, 16, invert);
+                        (
+                            KomaRpcResponse {
+                                id: req.id,
+                                result: Some(json!({
+                                    "epoch": epoch,
+                                    "width": 16,
+                                    "height": 16,
+                                    "byte_len": byte_len,
+                                    "has_protected_blackout": false,
+                                    "grid_cells": 225,
+                                })),
+                                error: None,
+                            },
+                            vec![memfd],
+                        )
+                    }
+                    "vseat.pointer_move" => {
+                        move_calls += 1;
+                        if move_calls == 1 {
+                            (
+                                KomaRpcResponse {
+                                    id: req.id,
+                                    result: None,
+                                    error: Some(KomaRpcError {
+                                        code: ERR_CODE_STALE_EPOCH,
+                                        symbol: Some("ERR_STALE_EPOCH".to_string()),
+                                        message: "epoch mismatch during glide".to_string(),
+                                        current_epoch: Some(7),
+                                        retryable: Some(false),
+                                        disposition: None,
+                                    }),
+                                },
+                                Vec::new(),
+                            )
+                        } else {
+                            (
+                                KomaRpcResponse {
+                                    id: req.id,
+                                    result: Some(json!({ "ok": true, "epoch": 10 })),
+                                    error: None,
+                                },
+                                Vec::new(),
+                            )
+                        }
+                    }
+                    "vseat.path" => (
+                        KomaRpcResponse {
+                            id: req.id,
+                            result: Some(json!({ "ok": true, "epoch": 11, "waypoints": 2 })),
+                            error: None,
+                        },
+                        Vec::new(),
+                    ),
+                    "vseat.cursor_label" | "vseat.cursor_settle" => (
+                        KomaRpcResponse {
+                            id: req.id,
+                            result: Some(json!({ "ok": true })),
+                            error: None,
+                        },
+                        Vec::new(),
+                    ),
+                    "lease.release" => (
+                        KomaRpcResponse {
+                            id: req.id,
+                            result: Some(json!({ "epoch": 12 })),
+                            error: None,
+                        },
+                        Vec::new(),
+                    ),
+                    other => panic!("unexpected RPC method: {other}"),
+                };
+                write_test_rpc_response(&server, &resp, fds).unwrap();
+            }
+            reqs
+        });
+
+        let ipc = KomaIpcClient::from_test_stream(client);
+        let report = engine
+            .run_task_with_ipc("ws_01", "Hover and draw curve", false, true, Some(ipc))
+            .await
+            .expect("hover-glide stale-epoch replan run");
+        assert_eq!(report.initial_epoch, Some(3));
+        assert_eq!(report.final_epoch, Some(12));
+        assert_eq!(report.halt_reason, None);
+        assert_eq!(report.executed_steps.len(), 2);
+        assert_eq!(report.executed_steps[0].status, "stale_epoch_replan");
+        assert_eq!(report.executed_steps[1].status, "ok");
+
+        let reqs = srv.join().unwrap();
+        let glide_reqs: Vec<_> = reqs
+            .iter()
+            .filter(|r| r.method == "vseat.pointer_move")
+            .collect();
+        let path_reqs: Vec<_> = reqs.iter().filter(|r| r.method == "vseat.path").collect();
+        assert_eq!(glide_reqs.len(), 2);
+        assert_eq!(glide_reqs[0].params["expected_epoch"], 3);
+        assert_eq!(
+            glide_reqs[0].params["target"],
+            json!({ "x": 120.0, "y": 240.0 })
+        );
+        // Replanned glide must use refreshed capture epoch 9 and new coordinates.
+        assert_eq!(glide_reqs[1].params["expected_epoch"], 9);
+        assert_eq!(
+            glide_reqs[1].params["target"],
+            json!({ "x": 520.0, "y": 310.0 })
+        );
+        // Original stale drag_path was never sent; only the replanned target ran.
+        assert_eq!(path_reqs.len(), 1);
+        assert_eq!(path_reqs[0].params["expected_epoch"], 10);
+        assert_eq!(
+            path_reqs[0].params["waypoints"][0],
+            json!({ "x": 520.0, "y": 310.0 })
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_task_halts_cleanly_on_consecutive_stale_epochs_human_preemption_and_protected_surface()
+     {
+        use crate::koma_ipc::{
+            KomaRpcError, KomaRpcResponse, create_sealed_test_rgba_memfd_inverted,
+            read_test_rpc_request, write_test_rpc_response,
+        };
+
+        let mock_addr = spawn_replan_aware_openai_server().await;
+
+        // Case 1: consecutive stale epochs exhaust replan budget and halt without resending.
+        {
+            let mut engine = build_test_engine(mock_addr);
+            engine.config.koma.hover_glide_ms = 0;
+            let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+            let srv = std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let mut reqs = Vec::new();
+                let mut capture_calls = 0_u32;
+                while let Ok(req) = read_test_rpc_request(&server, &mut buf) {
+                    let method = req.method.clone();
+                    reqs.push(req.clone());
+                    let (resp, fds) = match method.as_str() {
+                        "scene.inventory" => (
+                            KomaRpcResponse {
+                                id: req.id,
+                                result: Some(json!({
+                                    "workspaces": [{
+                                        "ws_id": "ws_01",
+                                        "name": "main",
+                                        "layout_mode": "dwindle",
+                                        "epoch": if capture_calls == 0 { 3 } else { 9 },
+                                        "is_human_preempted": false,
+                                        "viewport": { "width": 1280, "height": 800 },
+                                        "active_window": {
+                                            "win_id": "win_1",
+                                            "app_id": "app",
+                                            "title": if capture_calls == 0 { "old-window" } else { "updated-window" },
+                                            "is_floating": false,
+                                            "is_sandboxed": false
+                                        }
+                                    }]
+                                })),
+                                error: None,
+                            },
+                            Vec::new(),
+                        ),
+                        "capture.frame" => {
+                            capture_calls += 1;
+                            let epoch = match capture_calls {
+                                1 => 3,
+                                2 => 9,
+                                _ => 14,
+                            };
+                            let (memfd, byte_len) =
+                                create_sealed_test_rgba_memfd_inverted(16, 16, capture_calls > 1);
+                            (
+                                KomaRpcResponse {
+                                    id: req.id,
+                                    result: Some(json!({
+                                        "epoch": epoch,
+                                        "width": 16,
+                                        "height": 16,
+                                        "byte_len": byte_len,
+                                        "has_protected_blackout": false,
+                                        "grid_cells": 225,
+                                    })),
+                                    error: None,
+                                },
+                                vec![memfd],
+                            )
+                        }
+                        "vseat.path" => (
+                            KomaRpcResponse {
+                                id: req.id,
+                                result: None,
+                                error: Some(KomaRpcError {
+                                    code: ERR_CODE_STALE_EPOCH,
+                                    symbol: Some("ERR_STALE_EPOCH".to_string()),
+                                    message: "still stale".to_string(),
+                                    current_epoch: Some(7),
+                                    retryable: Some(false),
+                                    disposition: None,
+                                }),
+                            },
+                            Vec::new(),
+                        ),
+                        "vseat.cursor_label" | "vseat.cursor_settle" => (
+                            KomaRpcResponse {
+                                id: req.id,
+                                result: Some(json!({ "ok": true })),
+                                error: None,
+                            },
+                            Vec::new(),
+                        ),
+                        other => panic!("unexpected RPC method: {other}"),
+                    };
+                    write_test_rpc_response(&server, &resp, fds).unwrap();
+                }
+                reqs
+            });
+
+            let report = engine
+                .run_task_with_ipc(
+                    "ws_01",
+                    "Draw curve",
+                    false,
+                    true,
+                    Some(KomaIpcClient::from_test_stream(client)),
+                )
+                .await
+                .expect("consecutive stale halt");
+            assert_eq!(report.halt_reason.as_deref(), Some("stale_epoch"));
+            assert_eq!(report.final_epoch, Some(14));
+            assert_eq!(report.executed_steps.len(), 2);
+            assert_eq!(report.executed_steps[0].status, "stale_epoch_replan");
+            assert_eq!(report.executed_steps[1].status, "halted_stale_epoch");
+
+            let reqs = srv.join().unwrap();
+            let path_reqs: Vec<_> = reqs.iter().filter(|r| r.method == "vseat.path").collect();
+            assert_eq!(path_reqs.len(), 2);
+            assert_eq!(path_reqs[0].params["expected_epoch"], 3);
+            assert_eq!(path_reqs[1].params["expected_epoch"], 9);
+        }
+
+        // Case 2 & 3: immediate termination on 4091 (hover glide) and 4032 (main action) without capture/replan.
+        for (hover_ms, fail_method, err_code, expected_halt, expected_status) in [
+            (
+                20_u64,
+                "vseat.pointer_move",
+                ERR_CODE_HUMAN_PREEMPTED,
+                "human_preempted",
+                "halted_human_preempted",
+            ),
+            (
+                0_u64,
+                "vseat.path",
+                ERR_CODE_PROTECTED_SURFACE,
+                "protected_surface",
+                "halted_protected_surface",
+            ),
+        ] {
+            let mut engine = build_test_engine(mock_addr);
+            engine.config.koma.hover_glide_ms = hover_ms;
+            let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+            let srv = std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let mut reqs = Vec::new();
+                while let Ok(req) = read_test_rpc_request(&server, &mut buf) {
+                    let method = req.method.clone();
+                    reqs.push(req.clone());
+                    let (resp, fds) = match method.as_str() {
+                        "scene.inventory" => (
+                            KomaRpcResponse {
+                                id: req.id,
+                                result: Some(json!({
+                                    "workspaces": [{
+                                        "ws_id": "ws_01",
+                                        "name": "main",
+                                        "layout_mode": "dwindle",
+                                        "epoch": 3,
+                                        "is_human_preempted": false,
+                                        "viewport": { "width": 1280, "height": 800 },
+                                        "active_window": null
+                                    }]
+                                })),
+                                error: None,
+                            },
+                            Vec::new(),
+                        ),
+                        "capture.frame" => {
+                            let (memfd, byte_len) =
+                                create_sealed_test_rgba_memfd_inverted(16, 16, false);
+                            (
+                                KomaRpcResponse {
+                                    id: req.id,
+                                    result: Some(json!({
+                                        "epoch": 3,
+                                        "width": 16,
+                                        "height": 16,
+                                        "byte_len": byte_len,
+                                        "has_protected_blackout": false,
+                                        "grid_cells": 225,
+                                    })),
+                                    error: None,
+                                },
+                                vec![memfd],
+                            )
+                        }
+                        m if m == fail_method => (
+                            KomaRpcResponse {
+                                id: req.id,
+                                result: None,
+                                error: Some(KomaRpcError {
+                                    code: err_code,
+                                    symbol: None,
+                                    message: "immediate halt".to_string(),
+                                    current_epoch: Some(4),
+                                    retryable: Some(false),
+                                    disposition: None,
+                                }),
+                            },
+                            Vec::new(),
+                        ),
+                        "vseat.cursor_label" | "vseat.cursor_settle" => (
+                            KomaRpcResponse {
+                                id: req.id,
+                                result: Some(json!({ "ok": true })),
+                                error: None,
+                            },
+                            Vec::new(),
+                        ),
+                        other => panic!("unexpected RPC method: {other}"),
+                    };
+                    write_test_rpc_response(&server, &resp, fds).unwrap();
+                }
+                reqs
+            });
+
+            let report = engine
+                .run_task_with_ipc(
+                    "ws_01",
+                    "Draw curve",
+                    false,
+                    true,
+                    Some(KomaIpcClient::from_test_stream(client)),
+                )
+                .await
+                .expect("immediate halt run");
+            assert_eq!(report.halt_reason.as_deref(), Some(expected_halt));
+            assert_eq!(report.executed_steps.len(), 1);
+            assert_eq!(report.executed_steps[0].status, expected_status);
+
+            let reqs = srv.join().unwrap();
+            assert_eq!(
+                reqs.iter().filter(|r| r.method == "capture.frame").count(),
+                1,
+                "must not re-capture or replan on {expected_halt}"
+            );
+            assert_eq!(
+                reqs.iter().filter(|r| r.method == fail_method).count(),
+                1,
+                "must terminate immediately on {expected_halt}"
+            );
+        }
     }
 }

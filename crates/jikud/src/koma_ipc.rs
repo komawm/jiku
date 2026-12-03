@@ -1336,13 +1336,28 @@ pub(crate) fn write_test_rpc_response(
 
 #[cfg(test)]
 pub(crate) fn create_sealed_test_rgba_memfd(width: u32, height: u32) -> (OwnedFd, usize) {
+    create_sealed_test_rgba_memfd_inverted(width, height, false)
+}
+
+#[cfg(test)]
+pub(crate) fn create_sealed_test_rgba_memfd_inverted(
+    width: u32,
+    height: u32,
+    invert_horizontal: bool,
+) -> (OwnedFd, usize) {
     use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
     use std::io::Write as _;
 
     let mut rgba = Vec::with_capacity((width * height * 4) as usize);
     for y in 0..height {
         for x in 0..width {
-            rgba.extend_from_slice(&[((x * 60) % 256) as u8, ((y * 60) % 256) as u8, 128, 255]);
+            let rx = if invert_horizontal {
+                width.saturating_sub(1).saturating_sub(x)
+            } else {
+                x
+            };
+            let grad = ((rx * 255) / width.max(1)) as u8;
+            rgba.extend_from_slice(&[grad, ((y * 60) % 256) as u8, 128, 255]);
         }
     }
     let cname = std::ffi::CString::new("jiku_test_memfd").unwrap();
